@@ -3,6 +3,8 @@
 import { SignInButton, UserButton, useAuth } from "@clerk/nextjs";
 import { ArrowRight } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef } from "react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
@@ -49,4 +51,21 @@ export function CatalogHint() {
   const { isLoaded, isSignedIn } = useAuth();
   if (!isLoaded || isSignedIn) return null;
   return <p className="text-sm text-muted-foreground">Sign in to see who&apos;s lending and to request dates.</p>;
+}
+
+/**
+ * Sends the visitor into the app right after they sign in from the landing's
+ * modal, however Clerk completed it (password, OAuth, email code). Someone who
+ * arrives already signed in stays on the landing.
+ */
+export function RedirectAfterSignIn() {
+  const { isLoaded, isSignedIn } = useAuth();
+  const router = useRouter();
+  const sawSignedOut = useRef(false);
+  useEffect(() => {
+    if (!isLoaded) return;
+    if (!isSignedIn) sawSignedOut.current = true;
+    else if (sawSignedOut.current) router.replace("/tools");
+  }, [isLoaded, isSignedIn, router]);
+  return null;
 }

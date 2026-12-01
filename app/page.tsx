@@ -1,4 +1,4 @@
-import { CatalogHint, HeaderAuth, HeroCta } from "@/components/landing-auth";
+import { CatalogHint, HeaderAuth, HeroCta, RedirectAfterSignIn } from "@/components/landing-auth";
 import { Logo } from "@/components/logo";
 import { PublicCatalog } from "@/components/public-catalog";
 
@@ -11,6 +11,7 @@ const steps = [
 export default function LandingPage() {
   return (
     <>
+      <RedirectAfterSignIn />
       <header className="mx-auto flex h-16 w-full max-w-6xl items-center justify-between px-4">
         <Logo />
         <HeaderAuth />
