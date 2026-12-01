@@ -47,15 +47,6 @@ export function HeroCta() {
 
 export function CatalogHint() {
   const { isLoaded, isSignedIn } = useAuth();
-  if (isLoaded && isSignedIn) {
-    return (
-      <p className="mt-1 text-sm text-muted-foreground">
-        <Link href="/tools" className="font-medium text-primary underline-offset-4 hover:underline">
-          Open Browse
-        </Link>{" "}
-        to see details and request a loan.
-      </p>
-    );
-  }
-  return <p className="mt-1 text-sm text-muted-foreground">Sign in to see details and request a loan.</p>;
+  if (!isLoaded || isSignedIn) return null;
+  return <p className="text-sm text-muted-foreground">Sign in to see who&apos;s lending and to request dates.</p>;
 }

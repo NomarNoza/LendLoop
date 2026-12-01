@@ -1,12 +1,11 @@
-import { CalendarCheck, HandHeart, ShieldCheck } from "lucide-react";
 import { CatalogHint, HeaderAuth, HeroCta } from "@/components/landing-auth";
 import { Logo } from "@/components/logo";
 import { PublicCatalog } from "@/components/public-catalog";
 
 const steps = [
-  { icon: HandHeart, title: "List what you own", text: "Drills, ladders, tents, stand mixers: the stuff that sits in a closet 360 days a year." },
-  { icon: CalendarCheck, title: "Request dates", text: "Pick a date range. The owner approves or declines, and you both get notified." },
-  { icon: ShieldCheck, title: "Bring it back", text: "Friendly reminders if a loan runs late. Reliable neighbors earn a Trusted Lender badge." },
+  { title: "List what you own", text: "Drills, ladders, tents, stand mixers: the stuff that sits in a closet 360 days a year." },
+  { title: "Request dates", text: "Pick a date range. The owner approves or declines, and you both get a note." },
+  { title: "Bring it back", text: "A friendly reminder if a loan runs late. Reliable neighbors earn a Trusted Lender badge." },
 ];
 
 export default function LandingPage() {
@@ -18,40 +17,43 @@ export default function LandingPage() {
       </header>
 
       <main className="flex-1">
-        <section className="mx-auto max-w-6xl px-4 pt-14 pb-16 sm:pt-20">
-          <p className="mb-4 text-sm font-medium text-primary">Your neighborhood tool shed</p>
-          <h1 className="max-w-2xl text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
-            Borrow what you need. Lend what you don&apos;t.
-          </h1>
-          <p className="mt-5 max-w-xl text-lg text-muted-foreground text-pretty">
-            LendLoop is a lending board for neighbors. Share the tools you rarely use and borrow the ones you need,
-            without buying another drill.
-          </p>
-          <div className="mt-8">
-            <HeroCta />
-          </div>
-        </section>
-
-        <section className="border-y bg-card/60">
-          <div className="mx-auto grid max-w-6xl gap-8 px-4 py-12 sm:grid-cols-3">
-            {steps.map(({ icon: Icon, title, text }) => (
-              <div key={title}>
-                <Icon className="mb-3 size-5 text-primary" aria-hidden />
-                <h2 className="font-medium">{title}</h2>
-                <p className="mt-1 text-sm text-muted-foreground">{text}</p>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        <section className="mx-auto max-w-6xl px-4 py-14" aria-labelledby="available-heading">
-          <div className="mb-6">
-            <h2 id="available-heading" className="text-xl font-semibold tracking-tight">
-              Available right now
-            </h2>
-            <CatalogHint />
+        <section className="mx-auto grid max-w-6xl items-center gap-12 px-4 pt-10 pb-16 sm:pt-16 lg:grid-cols-[1.1fr_1fr] lg:gap-16 lg:pb-24">
+          <div>
+            <p className="mb-4 text-sm font-medium text-primary">Your neighborhood tool shed</p>
+            <h1 className="text-4xl font-semibold tracking-tight text-balance sm:text-5xl">
+              Borrow what you need. Lend what you don&apos;t.
+            </h1>
+            <p className="mt-5 max-w-[34rem] text-lg text-muted-foreground text-pretty">
+              LendLoop is a lending board for neighbors. Share the tools you rarely use and borrow the ones you need,
+              without buying another drill.
+            </p>
+            <div className="mt-8 flex flex-col items-start gap-3">
+              <HeroCta />
+              <CatalogHint />
+            </div>
           </div>
           <PublicCatalog />
+        </section>
+
+        <section aria-labelledby="how-heading" className="border-t bg-secondary/50">
+          <div className="mx-auto max-w-6xl px-4 py-14">
+            <h2 id="how-heading" className="text-sm font-medium text-muted-foreground">
+              How it works
+            </h2>
+            <ol className="mt-6 grid gap-8 sm:grid-cols-3 sm:gap-10">
+              {steps.map(({ title, text }, i) => (
+                <li key={title} className="flex gap-4">
+                  <span aria-hidden className="text-3xl leading-none font-semibold text-primary tabular-nums">
+                    {i + 1}
+                  </span>
+                  <div>
+                    <h3 className="font-medium">{title}</h3>
+                    <p className="mt-1 text-sm text-muted-foreground">{text}</p>
+                  </div>
+                </li>
+              ))}
+            </ol>
+          </div>
         </section>
       </main>
 

@@ -2,7 +2,7 @@
 
 import { useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
-import { SearchX } from "lucide-react";
+import { SearchX, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { ConfirmButton } from "@/components/confirm-button";
 import { EmptyState, ListSkeleton, PageHeader } from "@/components/states";
@@ -66,7 +66,7 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
       aria-pressed={active}
       onClick={onClick}
       className={cn(
-        "rounded-full border px-3 py-1 text-sm transition-colors",
+        "rounded-full border px-3 py-1 text-sm transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50 pointer-coarse:py-2",
         active ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-muted",
       )}
     >
@@ -110,8 +110,14 @@ function ToolCard({ tool }: { tool: Tool }) {
         <div className="flex shrink-0 gap-2">
           {viewer.role === "admin" && !tool.isMine && (
             <ConfirmButton
-              label="Remove"
+              label={
+                <>
+                  <Trash2 aria-hidden />
+                  <span className="sr-only">Remove listing</span>
+                </>
+              }
               variant="ghost"
+              size="icon-sm"
               title={`Remove "${tool.name}"?`}
               description="The listing disappears for everyone and pending requests are cancelled. Approved loans stay until returned."
               confirmLabel="Remove listing"

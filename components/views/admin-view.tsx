@@ -213,7 +213,7 @@ function Users() {
                   <TableCell className="font-medium">
                     {u.name} {u.isMe && <span className="text-xs text-muted-foreground">(you)</span>}
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{u.email ?? "—"}</TableCell>
+                  <TableCell className="text-muted-foreground">{u.email ?? "Not set"}</TableCell>
                   <TableCell>{u.role === "admin" ? <Badge>Admin</Badge> : <span className="text-muted-foreground">User</span>}</TableCell>
                   <TableCell className="tabular-nums">{u.activeListings}</TableCell>
                   <TableCell className="text-right">

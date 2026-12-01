@@ -32,7 +32,7 @@ export function ConfirmButton({
   onConfirm: () => Promise<boolean>;
   pending?: boolean;
   variant?: "outline" | "destructive" | "ghost" | "default";
-  size?: "sm" | "default" | "xs";
+  size?: "sm" | "default" | "xs" | "icon-sm";
 }) {
   const [open, setOpen] = useState(false);
   return (
