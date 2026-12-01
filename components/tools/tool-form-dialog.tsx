@@ -1,7 +1,7 @@
 "use client";
 
 import { Plus } from "lucide-react";
-import { useState, type FormEvent, type ReactElement } from "react";
+import { useRef, useState, type FormEvent, type ReactElement } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -39,11 +39,14 @@ export function ToolFormDialog({
   const create = useConvexAction(api.tools.create);
   const update = useConvexAction(api.tools.update);
   const pending = create.pending || update.pending;
+  // Each opening is a session; a save only closes the session that started it.
+  const session = useRef(0);
 
   function onOpenChange(next: boolean) {
-    // Don't close (or reset) the form while a save is in flight.
-    if (!next && pending) return;
+    // Closing is always allowed (even mid-save, e.g. offline): the save still
+    // completes, and its toast says so.
     if (next) {
+      session.current += 1;
       setValues(
         tool
           ? { name: tool.name, category: tool.category, condition: tool.condition, description: tool.description }
@@ -55,10 +58,11 @@ export function ToolFormDialog({
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
+    const startedIn = session.current;
     const ok = tool
       ? await update.execute({ toolId: tool._id, ...values }, "Listing updated")
       : await create.execute(values, `${values.name.trim()} is now listed`);
-    if (ok) setOpen(false);
+    if (ok && session.current === startedIn) setOpen(false);
   }
 
   const set = <K extends keyof ToolValues>(key: K, value: ToolValues[K]) =>
@@ -146,7 +150,7 @@ export function ToolFormDialog({
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={pending}>

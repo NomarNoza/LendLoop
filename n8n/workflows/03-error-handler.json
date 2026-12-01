@@ -6,7 +6,7 @@
   "nodes": [
     {
       "parameters": {},
-      "id": "1189be0d-49d7-4ece-abf1-61affe40083f",
+      "id": "1eb6f55e-9e5e-4804-bc1a-92e8316d270d",
       "name": "When a LendLoop workflow fails",
       "type": "n8n-nodes-base.errorTrigger",
       "typeVersion": 1,
@@ -17,9 +17,9 @@
     },
     {
       "parameters": {
-        "jsCode": "// Runs first and needs nothing external, so the alert fires even when Convex itself is down.\n// MOCK ALERT: swap the console line for Slack/Email to page whoever runs the integration.\nconst { execution, trigger, workflow = {} } = $input.first().json;\nconst err = (execution && execution.error) || (trigger && trigger.error) || {};\n// Trigger failures have no execution id: derive a stable one so re-processing doesn't duplicate.\nconst executionId = execution && execution.id\n  ? String(execution.id)\n  : `trigger:${workflow.id || 'unknown'}:${err.timestamp || Math.floor(Date.now() / 60000)}`;\nconst payload = {\n  executionId,\n  workflow: String(workflow.name || 'unknown workflow'),\n  node: execution && execution.lastNodeExecuted ? String(execution.lastNodeExecuted) : (trigger ? 'trigger' : undefined),\n  message: String(err.message || 'unknown error').slice(0, 300),\n};\nconsole.log(`[LendLoop automation error] ${payload.workflow} > ${payload.node || '?'}: ${payload.message} (execution ${payload.executionId})`);\nreturn [{ json: { payload } }];"
+        "jsCode": "// Runs first and needs nothing external, so the alert fires even when Convex itself is down.\n// MOCK ALERT: swap the console line for Slack/Email to page whoever runs the integration.\nconst crypto = require('crypto');\nconst { execution, trigger, workflow = {} } = $input.first().json;\nconst err = (execution && execution.error) || (trigger && trigger.error) || {};\nconst message = String(err.message || (err.cause && err.cause.message) || err.description || 'unknown error').slice(0, 300);\n// Trigger failures have no execution id. Derive a stable one from what identifies the failure\n// (workflow, error, original timestamp or else the UTC day), so re-processing never duplicates it.\nconst executionId = execution && execution.id\n  ? String(execution.id)\n  : 'trigger:' + crypto.createHash('sha256')\n      .update([workflow.id || 'unknown', err.name || '', message, err.timestamp || new Date().toISOString().slice(0, 10)].join('|'))\n      .digest('hex').slice(0, 24);\nconst payload = {\n  executionId,\n  workflow: String(workflow.name || 'unknown workflow'),\n  node: execution && execution.lastNodeExecuted ? String(execution.lastNodeExecuted) : (trigger ? 'trigger' : undefined),\n  message,\n};\nconsole.log(`[LendLoop automation error] ${payload.workflow} > ${payload.node || '?'}: ${payload.message} (execution ${payload.executionId})`);\nreturn [{ json: { payload } }];"
       },
-      "id": "d6dae334-9df0-4adb-8c5a-775c8686d8bb",
+      "id": "2137fa47-58f2-415b-b168-82bb1e237a27",
       "name": "Alert (mock)",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
@@ -30,43 +30,16 @@
     },
     {
       "parameters": {
-        "jsCode": "// Signs a request to Convex: HMAC-SHA256 over `${timestamp}.${METHOD}.${pathAndQuery}.${body}`.\n// Secrets come from the n8n container environment, never from this workflow.\nconst crypto = require('crypto');\nconst base = ($env.LENDLOOP_CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst secret = $env.LENDLOOP_CONVEX_INBOUND_SECRET;\nif (!base || !secret) {\n  throw new Error('LENDLOOP_CONVEX_SITE_URL and LENDLOOP_CONVEX_INBOUND_SECRET must be set in the n8n environment');\n}\nfunction signedRequest(method, pathAndQuery, payload) {\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = Math.floor(Date.now() / 1000).toString();\n  const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${method}.${pathAndQuery}.${body}`).digest('hex');\n  return {\n    method,\n    url: base + pathAndQuery,\n    body,\n    headers: {\n      'content-type': 'application/json',\n      'x-lendloop-timestamp': timestamp,\n      'x-lendloop-signature': `sha256=${signature}`,\n    },\n  };\n}\n\n// Report the failed run to Convex so admins see it in the app. Idempotent per execution id.\nconst { payload } = $input.first().json;\nreturn [{ json: { request: signedRequest('POST', '/n8n/workflow-errors', payload) } }];\n"
+        "jsCode": "// ---- Convex client: signs every attempt freshly, retries transient failures. ----\n// Signature: HMAC-SHA256 over `${timestamp}.${METHOD}.${pathAndQuery}.${body}`.\n// Secrets come from the n8n container environment, never from this workflow.\nconst crypto = require('crypto');\nconst base = ($env.LENDLOOP_CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst secret = $env.LENDLOOP_CONVEX_INBOUND_SECRET;\nif (!base || !secret) throw new Error('LENDLOOP_CONVEX_SITE_URL and LENDLOOP_CONVEX_INBOUND_SECRET must be set in the n8n environment');\nconst helpers = this.helpers;\nconst sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));\nasync function convex(method, pathAndQuery, payload) {\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  let lastError;\n  for (let attempt = 1; attempt <= 3; attempt++) {\n    const timestamp = Math.floor(Date.now() / 1000).toString();\n    const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${method}.${pathAndQuery}.${body}`).digest('hex');\n    let res;\n    try {\n      res = await helpers.httpRequest({\n        method,\n        url: base + pathAndQuery,\n        headers: { 'content-type': 'application/json', 'x-lendloop-timestamp': timestamp, 'x-lendloop-signature': `sha256=${signature}` },\n        body: body || undefined,\n        json: false,\n        returnFullResponse: true,\n        ignoreHttpStatusErrors: true,\n        timeout: 10000,\n      });\n    } catch (e) {\n      lastError = e; // network error: retry\n      if (attempt < 3) await sleep(2000 * attempt);\n      continue;\n    }\n    const raw = Buffer.isBuffer(res.body) ? res.body.toString('utf8') : typeof res.body === 'string' ? res.body : JSON.stringify(res.body);\n    let data = null;\n    try { data = raw ? JSON.parse(raw) : null; } catch (e) { data = { error: raw.slice(0, 200) }; }\n    if (res.statusCode >= 200 && res.statusCode < 300) return data;\n    const err = new Error(`Convex ${method} ${pathAndQuery.split('?')[0]} -> HTTP ${res.statusCode}: ${(data && data.error) || ''}`);\n    err.status = res.statusCode;\n    err.data = data;\n    if (res.statusCode < 500 && res.statusCode !== 408 && res.statusCode !== 429) throw err; // not retryable\n    lastError = err;\n    if (attempt < 3) await sleep(2000 * attempt);\n  }\n  throw lastError;\n}\n\n// Record the failed run in Convex so admins see it in the app. Idempotent per execution id.\nconst { payload } = $input.first().json;\nreturn [{ json: await convex('POST', '/n8n/workflow-errors', payload) }];\n"
       },
-      "id": "f093cce1-d9e5-4ad4-a7de-f8fc12fc0fad",
-      "name": "Sign error report",
+      "id": "e0e9bd4b-68b6-4580-b9d0-ec25c4f8a8e4",
+      "name": "Report to Convex",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
         440,
         300
       ]
-    },
-    {
-      "parameters": {
-        "method": "={{ $json.request.method }}",
-        "url": "={{ $json.request.url }}",
-        "sendHeaders": true,
-        "specifyHeaders": "json",
-        "jsonHeaders": "={{ JSON.stringify($json.request.headers) }}",
-        "sendBody": true,
-        "contentType": "raw",
-        "rawContentType": "application/json",
-        "body": "={{ $json.request.body }}",
-        "options": {
-          "timeout": 10000
-        }
-      },
-      "id": "aa29ef93-cc25-4129-8598-514839a17e43",
-      "name": "Report to Convex",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [
-        660,
-        300
-      ],
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 3000
     }
   ],
   "connections": {
@@ -82,17 +55,6 @@
       ]
     },
     "Alert (mock)": {
-      "main": [
-        [
-          {
-            "node": "Sign error report",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Sign error report": {
       "main": [
         [
           {

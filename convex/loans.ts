@@ -4,12 +4,12 @@ import type { MutationCtx, QueryCtx } from "./_generated/server";
 import {
   LIMITS,
   daysBetween,
-  firstName,
   isIsoDate,
   isOverdue,
   occupiedRange,
+  publicNameOf,
   rangesOverlap,
-  resolveToday,
+  serverToday,
   toIsoDate,
   type LoanStatus,
 } from "./lib/domain";
@@ -18,7 +18,9 @@ import { assertLoanParticipantOrAdmin, getActiveTool, userMutation, userQuery } 
 import { enqueueLoanEvent } from "./notifications";
 import { approvedLoansFor } from "./tools";
 
-const LIST_LIMIT = 100;
+/** Closed loans shown as history. Open ones (pending/approved) are always listed in full. */
+const HISTORY_LIMIT = 50;
+const OPEN: LoanStatus[] = ["pending", "approved"];
 const ACTIVITY_LIMIT = 10;
 const vToday = v.optional(v.string());
 
@@ -98,7 +100,7 @@ async function toLoanView(ctx: QueryCtx, loan: Doc<"loans">, perspective: "borro
     _creationTime: loan._creationTime,
     tool: { name: tool?.name ?? "Removed tool", category: tool?.category ?? "other", removed: tool?.removedAt !== undefined },
     counterpart: {
-      firstName: firstName(counterpart?.name ?? ""),
+      firstName: publicNameOf(counterpart),
       trustedLender: perspective === "borrower" ? (counterpart?.trustedLender ?? false) : false,
     },
     startDate: loan.startDate,
@@ -242,15 +244,33 @@ export const markReturned = userMutation({
 // Views
 // ---------------------------------------------------------------------------
 
+/**
+ * A participant's loans: every open one (pending or approved, via the
+ * `*_status` index, never cut off by newer history) plus recent closed ones.
+ */
+async function loansFor(ctx: QueryCtx, side: "borrower" | "lender", userId: Id<"users">) {
+  const open = (
+    await Promise.all(
+      OPEN.map((status) =>
+        side === "borrower"
+          ? ctx.db.query("loans").withIndex("by_borrower_status", (q) => q.eq("borrowerId", userId).eq("status", status)).collect()
+          : ctx.db.query("loans").withIndex("by_lender_status", (q) => q.eq("lenderId", userId).eq("status", status)).collect(),
+      ),
+    )
+  ).flat();
+  const recent =
+    side === "borrower"
+      ? await ctx.db.query("loans").withIndex("by_borrower", (q) => q.eq("borrowerId", userId)).order("desc").take(HISTORY_LIMIT + open.length)
+      : await ctx.db.query("loans").withIndex("by_lender", (q) => q.eq("lenderId", userId)).order("desc").take(HISTORY_LIMIT + open.length);
+  const history = recent.filter((l) => !OPEN.includes(l.status)).slice(0, HISTORY_LIMIT);
+  return [...open, ...history].sort((a, b) => b._creationTime - a._creationTime);
+}
+
 export const myRequests = userQuery({
   args: { today: vToday },
   handler: async (ctx, args) => {
-    const today = resolveToday(args.today, Date.now());
-    const loans = await ctx.db
-      .query("loans")
-      .withIndex("by_borrower", (q) => q.eq("borrowerId", ctx.viewer._id))
-      .order("desc")
-      .take(LIST_LIMIT);
+    const today = serverToday(args.today, Date.now());
+    const loans = await loansFor(ctx, "borrower", ctx.viewer._id);
     return Promise.all(loans.map((l) => toLoanView(ctx, l, "borrower", today)));
   },
 });
@@ -258,26 +278,21 @@ export const myRequests = userQuery({
 export const incoming = userQuery({
   args: { today: vToday },
   handler: async (ctx, args) => {
-    const today = resolveToday(args.today, Date.now());
-    const loans = await ctx.db
-      .query("loans")
-      .withIndex("by_lender", (q) => q.eq("lenderId", ctx.viewer._id))
-      .order("desc")
-      .take(LIST_LIMIT);
+    const today = serverToday(args.today, Date.now());
+    const loans = await loansFor(ctx, "lender", ctx.viewer._id);
     return Promise.all(loans.map((l) => toLoanView(ctx, l, "lender", today)));
   },
 });
 
-/** Badge count for the "Incoming" nav item. */
+/** Badge count for the "Incoming" nav item: every pending request, from the index. */
 export const incomingPendingCount = userQuery({
   args: {},
   handler: async (ctx) => {
-    const loans = await ctx.db
+    const pending = await ctx.db
       .query("loans")
-      .withIndex("by_lender", (q) => q.eq("lenderId", ctx.viewer._id))
-      .order("desc")
-      .take(LIST_LIMIT);
-    return loans.filter((l) => l.status === "pending").length;
+      .withIndex("by_lender_status", (q) => q.eq("lenderId", ctx.viewer._id).eq("status", "pending"))
+      .collect();
+    return pending.length;
   },
 });
 

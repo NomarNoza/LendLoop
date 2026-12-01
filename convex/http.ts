@@ -9,7 +9,7 @@ import { internal } from "./_generated/api";
 import { httpAction, type ActionCtx } from "./_generated/server";
 import { toIsoDate } from "./lib/domain";
 import type { AppErrorData } from "./lib/errors";
-import { SIGNATURE_HEADER, TIMESTAMP_HEADER, inboundStringToSign, verifySignature } from "./lib/hmac";
+import { SIGNATURE_HEADER, TIMESTAMP_HEADER, verifySignature, withBody } from "./lib/hmac";
 
 const MAX_BODY_BYTES = 16 * 1024;
 
@@ -51,9 +51,9 @@ function oneOf<T extends string>(body: Body, field: string, allowed: readonly T[
  * Reads the body as bytes and stops at the cap, whether or not the client
  * sent a Content-Length. Returns null when the body is too large.
  */
-async function readBodyCapped(request: Request, maxBytes: number): Promise<string | null> {
+async function readBodyCapped(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer> | null> {
   if (Number(request.headers.get("content-length") ?? 0) > maxBytes) return null;
-  if (!request.body) return "";
+  if (!request.body) return new Uint8Array(0);
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -73,7 +73,7 @@ async function readBodyCapped(request: Request, maxBytes: number): Promise<strin
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return bytes;
 }
 
 /** Wraps a handler with size limit, signature check, JSON parsing and error mapping. */
@@ -89,11 +89,12 @@ function signed(handler: (ctx: ActionCtx, body: Body, url: URL) => Promise<unkno
     if (raw === null) return json(413, { error: "payload too large" });
 
     const url = new URL(request.url);
+    // Signed message = `${ts}.${METHOD}.${path+query}.` followed by the exact body bytes.
     const verdict = await verifySignature({
       secret,
       timestamp: request.headers.get(TIMESTAMP_HEADER),
       signature: request.headers.get(SIGNATURE_HEADER),
-      stringToSign: (ts) => inboundStringToSign(ts, request.method, url.pathname + url.search, raw),
+      stringToSign: (ts) => withBody(`${ts}.${request.method.toUpperCase()}.${url.pathname}${url.search}.`, raw),
       nowMs: Date.now(),
     });
     if (!verdict.ok) {
@@ -105,7 +106,8 @@ function signed(handler: (ctx: ActionCtx, body: Body, url: URL) => Promise<unkno
     let body: Body = {};
     if (raw.length > 0) {
       try {
-        const parsed: unknown = JSON.parse(raw);
+        // Decoded only after the signature over the raw bytes checked out.
+        const parsed: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
         if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error();
         body = parsed as Body;
       } catch {
@@ -117,6 +119,7 @@ function signed(handler: (ctx: ActionCtx, body: Body, url: URL) => Promise<unkno
       return json(200, await handler(ctx, body, url));
     } catch (e) {
       if (e instanceof BadRequest) return json(400, { error: e.message });
+      if (e instanceof DayChanged) return json(409, { error: "the UTC day changed; restart from the first page", restart: true });
       if (e instanceof ConvexError) {
         const data = e.data as AppErrorData;
         return json(STATUS_BY_CODE[data.code] ?? 400, { error: data.message });
@@ -130,13 +133,21 @@ function signed(handler: (ctx: ActionCtx, body: Body, url: URL) => Promise<unkno
 const RESULT = ["sent", "failed"] as const;
 const http = httpRouter();
 
-/** One page of overdue loans. Follow `cursor` until `isDone` (the n8n workflow does). */
+class DayChanged extends Error {}
+
+/**
+ * One page of overdue loans. Follow `cursor` (passing back the `asOf` of the
+ * first page) until `isDone`. A cursor belongs to one day's query: if the UTC
+ * day changes mid-walk the endpoint answers 409 and the caller restarts.
+ */
 http.route({
   path: "/n8n/overdue-loans",
   method: "GET",
   handler: signed(async (ctx, _body, url) => {
     const asOf = toIsoDate(Date.now());
     const cursor = url.searchParams.get("cursor");
+    const requestedDay = url.searchParams.get("asOf");
+    if (cursor && requestedDay !== asOf) throw new DayChanged();
     if (cursor !== null && cursor.length > 2000) throw new BadRequest('"cursor" is too long');
     const page = await ctx.runQuery(internal.automation.overdueLoans, {
       asOf,
@@ -192,6 +203,21 @@ http.route({
       status: oneOf(body, "status", RESULT),
       channel: str(body, "channel", false),
       error: str(body, "error", false),
+    }),
+  ),
+});
+
+/** The mock channel: deliver and record in one transaction (see automation.deliverMock). */
+http.route({
+  path: "/n8n/deliveries",
+  method: "POST",
+  handler: signed(async (ctx, body) =>
+    ctx.runMutation(internal.automation.deliverMock, {
+      key: str(body, "key")!,
+      claimToken: str(body, "claimToken")!,
+      to: str(body, "to")!,
+      subject: str(body, "subject")!,
+      text: str(body, "text")!,
     }),
   ),
 });

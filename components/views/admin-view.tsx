@@ -14,6 +14,7 @@ import { api } from "@/convex/_generated/api";
 import { LIMITS, LOAN_STATUSES, type LoanStatus } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useViewer } from "@/hooks/use-viewer";
+import { useStableQuery } from "@/hooks/use-stable-query";
 import { useUtcToday } from "@/hooks/use-utc-today";
 import { formatRange, timeAgo } from "@/lib/format";
 
@@ -121,7 +122,7 @@ function AllLoans() {
   const [status, setStatus] = useState<LoanStatus | "">("");
   const [overdueOnly, setOverdueOnly] = useState(false);
   const today = useUtcToday();
-  const loans = useQuery(api.admin.allLoans, today ? { status: status || undefined, overdueOnly, today } : "skip");
+  const loans = useStableQuery(api.admin.allLoans, today ? { status: status || undefined, overdueOnly, today } : "skip");
 
   return (
     <section>
@@ -205,7 +206,6 @@ function Users() {
             <TableHeader>
               <TableRow>
                 <TableHead>Name</TableHead>
-                <TableHead>Email</TableHead>
                 <TableHead>Role</TableHead>
                 <TableHead>Listings</TableHead>
                 <TableHead className="text-right">Trusted Lender</TableHead>
@@ -217,7 +217,6 @@ function Users() {
                   <TableCell className="font-medium">
                     {u.name} {u.isMe && <span className="text-xs text-muted-foreground">(you)</span>}
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{u.email ?? "Not set"}</TableCell>
                   <TableCell>{u.role === "admin" ? <Badge>Admin</Badge> : <span className="text-muted-foreground">User</span>}</TableCell>
                   <TableCell className="tabular-nums">{u.activeListings}</TableCell>
                   <TableCell className="text-right">

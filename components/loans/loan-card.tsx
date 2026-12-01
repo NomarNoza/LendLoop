@@ -74,7 +74,7 @@ export function LoanCard({
     <li className="flex flex-col gap-3 rounded-xl border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
-          <h3 className="font-medium">{toolName}</h3>
+          <h3 className="min-w-0 font-medium [overflow-wrap:anywhere]">{toolName}</h3>
           {toolRemoved && <span className="text-xs text-muted-foreground">(listing removed)</span>}
           <LoanStatusBadge status={status} overdue={overdue} />
         </div>

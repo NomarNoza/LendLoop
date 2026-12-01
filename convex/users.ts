@@ -1,30 +1,42 @@
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
-import { firstName } from "./lib/domain";
+import { publicNameOf } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { identityMutation, publicQuery } from "./lib/functions";
 
-/**
- * Display name from the verified JWT. Never derived from the email address:
- * other neighbors see this name, and an email's local part can be personal.
- */
-function displayName(identity: { name?: string; givenName?: string; familyName?: string }) {
+type Claims = { name?: string; givenName?: string; familyName?: string };
+
+/** Full name for admins. Never derived from the email address. */
+function fullName(identity: Claims) {
   const name =
     identity.name?.trim() || [identity.givenName, identity.familyName].filter(Boolean).join(" ").trim();
   return name && !name.includes("@") ? name : "Neighbor";
 }
 
 /**
+ * The name other neighbors see: the verified given name (Clerk's `given_name`
+ * claim) and nothing else. A surname-only profile, or a token without the
+ * claim, shows as "Neighbor" rather than guessing from the full name.
+ */
+function publicName(identity: Claims) {
+  const given = identity.givenName?.trim().split(/\s+/)[0];
+  return given && !/[@+]/.test(given) ? given : "Neighbor";
+}
+
+/**
  * Called by the client right after Clerk sign-in. Creates the user row (role
- * "user") or refreshes name/email from the verified JWT. The role is never
+ * "user") or refreshes names/email from the verified JWT. The role is never
  * read from client input.
  */
 export const store = identityMutation({
   args: {},
   handler: async (ctx) => {
     const { identity } = ctx;
-    const name = displayName(identity);
-    const email = identity.email?.toLowerCase();
+    const profile = {
+      name: fullName(identity),
+      publicName: publicName(identity),
+      email: identity.email?.toLowerCase(),
+    };
 
     const existing = await ctx.db
       .query("users")
@@ -32,16 +44,15 @@ export const store = identityMutation({
       .unique();
 
     if (existing) {
-      if (existing.name !== name || existing.email !== email) {
-        await ctx.db.patch(existing._id, { name, email });
+      if (existing.name !== profile.name || existing.publicName !== profile.publicName || existing.email !== profile.email) {
+        await ctx.db.patch(existing._id, profile);
       }
       return existing._id;
     }
 
     return await ctx.db.insert("users", {
       tokenIdentifier: identity.tokenIdentifier,
-      name,
-      email,
+      ...profile,
       role: "user",
       trustedLender: false,
     });
@@ -62,7 +73,7 @@ export const me = publicQuery({
     return {
       _id: user._id,
       name: user.name,
-      firstName: firstName(user.name),
+      firstName: publicNameOf(user),
       role: user.role,
       trustedLender: user.trustedLender,
     };

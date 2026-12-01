@@ -1,11 +1,11 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../convex/_generated/api";
-import { day, drill, expectCode, setup, signIn } from "./setup";
+import { day, drill, expectCode, pinClock, setup, signIn } from "./setup";
 
 vi.stubEnv("N8N_LOAN_EVENTS_URL", "");
 // Loan changes schedule outbox deliveries; keep them from running on real timers.
 beforeEach(() => {
-  vi.useFakeTimers();
+  pinClock();
 });
 
 async function world() {
@@ -95,27 +95,36 @@ describe("state machine", () => {
 });
 
 describe("outbox events", () => {
-  test("each status change queues one minimal event for the right recipient", async () => {
+  test("each status change queues one event, delivered with a minimal payload", async () => {
     const { t, ana, bo, toolId } = await world();
+    const bodies: string[] = [];
+    vi.stubEnv("N8N_LOAN_EVENTS_URL", "https://n8n.test/hook");
+    vi.stubEnv("N8N_INBOUND_SECRET", "s");
+    vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
+      bodies.push(String(init.body));
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
     const loanId = await bo.as.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(2) });
     await ana.as.mutation(api.loans.approve, { loanId });
+    await t.finishAllScheduledFunctions(vi.runAllTimers);
+    vi.unstubAllGlobals();
 
-    const rows = await t.run((ctx) => ctx.db.query("outbox").collect());
-    const events = rows.map((r) => JSON.parse(r.body));
-    expect(events.map((e) => [e.type, e.recipient.role, e.recipient.firstName])).toEqual([
-      ["loan.requested", "lender", "Ana"],
+    const events = bodies.map((b) => JSON.parse(b));
+    expect(events.map((e) => [e.type, e.recipient.role, e.recipient.firstName]).sort()).toEqual([
       ["loan.approved", "borrower", "Bo"],
+      ["loan.requested", "lender", "Ana"],
     ]);
-
     const payload = events[0];
     expect(Object.keys(payload).sort()).toEqual(["eventId", "loan", "recipient", "tool", "type"]);
     expect(Object.keys(payload.loan).sort()).toEqual(["endDate", "startDate"]);
     expect(Object.keys(payload.tool)).toEqual(["name"]);
     expect(Object.keys(payload.recipient).sort()).toEqual(["email", "firstName", "role"]);
     // No user ids, token identifiers or descriptions leave Convex.
-    expect(rows[0].body).not.toContain(bo.userId);
-    expect(rows[0].body).not.toContain("clerk.test");
-    expect(rows[0].body).not.toContain(drill.description);
+    for (const body of bodies) {
+      expect(body).not.toContain(bo.userId);
+      expect(body).not.toContain("clerk.test");
+      expect(body).not.toContain(drill.description);
+    }
   });
 });
 
@@ -185,13 +194,54 @@ describe("loans that are out, upcoming or overdue", () => {
     expect(await ana.as.mutation(api.tools.remove, { toolId })).toEqual({ cancelledRequests: 25 });
   });
 
-  test("queries follow the day passed by the client (re-run at midnight)", async () => {
-    const { bo, ana, toolId } = await world();
+  test("the server's clock decides; the client's date only triggers a refresh", async () => {
+    const { t, bo, cy, ana, toolId } = await world();
     const loanId = await bo.as.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(2) });
     await ana.as.mutation(api.loans.approve, { loanId });
-    expect((await bo.as.query(api.tools.list, { today: day(0) }))[0].availability.status).toBe("available");
-    expect((await bo.as.query(api.tools.list, { today: day(1) }))[0].availability.status).toBe("on_loan");
-    // A client date more than a day off is ignored in favor of the server's.
-    expect((await bo.as.query(api.tools.list, { today: day(30) }))[0].availability.status).toBe("available");
+    // A device whose clock is a day ahead (or behind) changes nothing.
+    for (const d of [day(-1), day(0), day(1)]) {
+      expect((await cy.as.query(api.tools.list, { today: d }))[0].availability.status).toBe("available");
+      expect(await t.query(api.tools.publicCatalog, { today: d })).toHaveLength(1);
+    }
+    // When the server's day actually changes, the same query (new refresh signal) sees it.
+    const tomorrow = day(1);
+    vi.setSystemTime(new Date(`${tomorrow}T00:00:05Z`));
+    expect((await cy.as.query(api.tools.list, { today: tomorrow }))[0].availability.status).toBe("on_loan");
+    expect(await t.query(api.tools.publicCatalog, { today: tomorrow })).toEqual([]);
+  });
+
+  test("open loans are always listed, however much newer history exists", async () => {
+    const { t, ana, bo, toolId } = await world();
+    const out = await t.run((ctx) =>
+      ctx.db.insert("loans", { toolId, lenderId: ana.userId, borrowerId: bo.userId, startDate: day(-2), endDate: day(2), status: "approved" }),
+    );
+    for (let i = 0; i < 120; i++) {
+      await t.run((ctx) =>
+        ctx.db.insert("loans", { toolId, lenderId: ana.userId, borrowerId: bo.userId, startDate: day(-40), endDate: day(-39), status: "returned" }),
+      );
+    }
+    const incoming = await ana.as.query(api.loans.incoming, {});
+    expect(incoming.some((l) => l._id === out && l.status === "approved")).toBe(true);
+    expect(incoming.filter((l) => l.status === "returned")).toHaveLength(50);
+    expect((await bo.as.query(api.loans.myRequests, {})).some((l) => l._id === out)).toBe(true);
+  });
+
+  test("filters run before the limit (category, admin overdue)", async () => {
+    const { t, ana, bo, toolId } = await world();
+    const tent = await ana.as.mutation(api.tools.create, { ...drill, name: "Old tent", category: "camping" });
+    for (let i = 0; i < 205; i++) await ana.as.mutation(api.tools.create, { ...drill, name: `Drill ${i}` });
+    expect((await bo.as.query(api.tools.list, { category: "camping" })).map((x) => x._id)).toEqual([tent]);
+
+    const admin = await signIn(t, "Ada Admin", "admin");
+    const overdue = await t.run((ctx) =>
+      ctx.db.insert("loans", { toolId, lenderId: ana.userId, borrowerId: bo.userId, startDate: day(-9), endDate: day(-8), status: "approved" }),
+    );
+    for (let i = 0; i < 205; i++) {
+      await t.run((ctx) =>
+        ctx.db.insert("loans", { toolId: tent, lenderId: ana.userId, borrowerId: bo.userId, startDate: day(5), endDate: day(6), status: "pending" }),
+      );
+    }
+    const rows = await admin.as.query(api.admin.allLoans, { overdueOnly: true });
+    expect(rows.map((r) => r._id)).toEqual([overdue]);
   });
 });

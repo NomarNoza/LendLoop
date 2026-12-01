@@ -5,29 +5,43 @@
  * Both workflows use the same protocol per message (a reminder, or a loan
  * notification):
  *
- *   claim(key, runId)          -> { claimed, claimToken } | { claimed: false, reason }
- *   send                       (in n8n, with `key` as the channel's idempotency key)
- *   result(key, claimToken, sent|failed)
+ *   claim(key, runId)                 -> { claimed, claimToken } | { claimed: false, reason }
+ *   deliverMock(key, claimToken, msg) -> the mock channel: deliver + record in ONE transaction
+ *   result(key, claimToken, failed)   -> when delivery could not happen
  *
  * - `key` is unique per message (`reminder:<loanId>:<day>`, `notify:<eventId>`),
  *   so retries and re-runs never create a second record.
- * - A claim is a 15-minute lease. Repeating a claim with the same `runId` (an
- *   n8n HTTP retry after a lost response) gets the same lease back instead of
- *   being told to skip.
- * - A "failed" result only counts if it carries the current claim's token, so
- *   a late report from an expired run can't cancel a newer run's lease.
- *   A "sent" result always counts: the message went out, never resend it.
+ * - A claim is a 15-minute lease. A repeated claim from the same `runId`
+ *   (an n8n HTTP retry after a lost response) gets the same live lease back;
+ *   once a lease has expired, anyone (including that run) gets a fresh one.
+ * - The mock channel is exactly-once: `deliverMock` writes the message to the
+ *   `messages` mailbox and marks the key sent atomically, and only while the
+ *   caller holds the live lease. It re-checks, at that moment, that the
+ *   message still applies (today's reminder, a loan still in the announced
+ *   status). A real channel replaces it with a provider call that honors the
+ *   same key, then reports through `result`.
+ * - Results must carry a token issued for that key. A "failed" only counts
+ *   from the current lease; a "sent" from any issued token wins.
  */
 import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
-import { daysBetween, firstName, isOverdue, toIsoDate, type AutomationKind, type LoanEventType, type LoanStatus } from "./lib/domain";
+import {
+  daysBetween,
+  isOverdue,
+  publicNameOf,
+  toIsoDate,
+  type AutomationKind,
+  type LoanEventType,
+  type LoanStatus,
+} from "./lib/domain";
 import { appError } from "./lib/errors";
 
 export const LEASE_MS = 15 * 60_000;
 const DETAIL_MAX = 500;
 const OVERDUE_PAGE = 100;
+const MAX_TOKENS_KEPT = 10;
 
 export function reminderKey(loanId: Id<"loans">, asOf: string) {
   return `reminder:${loanId}:${asOf}`;
@@ -40,9 +54,10 @@ async function findByKey(ctx: MutationCtx, idempotencyKey: string) {
     .unique();
 }
 
-type ClaimResult =
-  | { claimed: true; claimToken: string; reason: null }
-  | { claimed: false; reason: "already_sent" | "in_progress" | "not_overdue" | "stale_date" | "superseded" };
+const leaseIsLive = (e: Doc<"automationEvents">, now: number) => e.status === "claimed" && now - e.at < LEASE_MS;
+
+type Skip = "already_sent" | "in_progress" | "not_overdue" | "stale_date" | "superseded";
+type ClaimResult = { claimed: true; claimToken: string; reason: null } | { claimed: false; reason: Skip };
 
 async function claim(
   ctx: MutationCtx,
@@ -53,16 +68,17 @@ async function claim(
   const now = Date.now();
   const existing = await findByKey(ctx, key);
   if (existing?.status === "sent") return { claimed: false, reason: "already_sent" };
-  if (existing?.status === "claimed") {
-    if (existing.claimedBy === runId && existing.claimToken) {
-      return { claimed: true, claimToken: existing.claimToken, reason: null };
-    }
-    if (now - existing.at < LEASE_MS) return { claimed: false, reason: "in_progress" };
+  if (existing && leaseIsLive(existing, now)) {
+    // Same run retrying its own claim: hand back its live lease.
+    if (existing.claimedBy === runId && existing.claimToken) return { claimed: true, claimToken: existing.claimToken, reason: null };
+    return { claimed: false, reason: "in_progress" };
   }
 
+  // No live lease (new, failed, or expired, even if it was this run's): take a fresh one.
   const attempts = (existing?.attempts ?? 0) + 1;
   const claimToken = `${runId}#${attempts}`;
-  const lease = { status: "claimed" as const, at: now, attempts, claimedBy: runId, claimToken };
+  const issuedTokens = [...(existing?.issuedTokens ?? []), claimToken].slice(-MAX_TOKENS_KEPT);
+  const lease = { status: "claimed" as const, at: now, attempts, claimedBy: runId, claimToken, issuedTokens };
   if (existing) await ctx.db.patch(existing._id, lease);
   else await ctx.db.insert("automationEvents", { idempotencyKey: key, ...fresh, ...lease });
   return { claimed: true, claimToken, reason: null };
@@ -76,9 +92,11 @@ async function recordResult(
 ) {
   const existing = await findByKey(ctx, key);
   if (!existing || existing.kind !== kind) throw appError("NOT_FOUND", "Unknown key. Claim it first.");
+  if (!existing.issuedTokens?.includes(r.claimToken)) throw appError("INVALID_INPUT", "That claimToken was never issued for this key.");
   if (existing.status === "sent") return { duplicate: true, ignored: null };
-  if (r.status === "failed" && existing.claimToken !== r.claimToken) {
-    return { duplicate: false, ignored: "stale_claim" as const };
+  if (r.status === "failed") {
+    if (existing.claimToken !== r.claimToken) return { duplicate: false, ignored: "stale_claim" as const };
+    if (existing.status === "failed") return { duplicate: true, ignored: null };
   }
   await ctx.db.patch(existing._id, {
     status: r.status,
@@ -97,6 +115,49 @@ const vResult = {
 };
 
 // ---------------------------------------------------------------------------
+// Which message a key refers to, and whether it still applies right now
+// ---------------------------------------------------------------------------
+
+/** The loan status each event announces. If the loan moved on, the message is obsolete. */
+const ANNOUNCES: Record<LoanEventType, LoanStatus> = {
+  "loan.requested": "pending",
+  "loan.approved": "approved",
+  "loan.declined": "declined",
+  "loan.cancelled": "cancelled",
+  "loan.returned": "returned",
+};
+
+type Target = { kind: AutomationKind; loanId: Id<"loans">; stillApplies: Skip | null };
+
+async function resolveKey(ctx: MutationCtx, key: string): Promise<Target> {
+  const reminder = /^reminder:([^:]+):(\d{4}-\d{2}-\d{2})$/.exec(key);
+  if (reminder) {
+    const loanId = ctx.db.normalizeId("loans", reminder[1]);
+    if (!loanId) throw appError("INVALID_INPUT", "Malformed reminder key.");
+    const loan = await ctx.db.get(loanId);
+    if (!loan) throw appError("NOT_FOUND", "Loan not found.");
+    // The day comes from the server, never from the key: a run that crosses
+    // midnight (or a forged future key) can't send a reminder for another day.
+    const stillApplies =
+      reminder[2] !== toIsoDate(Date.now()) ? "stale_date" : !isOverdue(loan, reminder[2]) ? "not_overdue" : null;
+    return { kind: "overdue_reminder", loanId, stillApplies };
+  }
+  const notify = /^notify:([0-9a-f-]{36})$/.exec(key);
+  if (notify) {
+    const outbox = await ctx.db
+      .query("outbox")
+      .withIndex("by_event", (q) => q.eq("eventId", notify[1]))
+      .unique();
+    if (!outbox) throw appError("NOT_FOUND", "Unknown eventId.");
+    // A retried "loan.requested" must not reach the lender after the borrower cancelled.
+    const loan = await ctx.db.get(outbox.loanId);
+    const stillApplies = !loan || loan.status !== ANNOUNCES[outbox.type] ? "superseded" : null;
+    return { kind: "request_notification", loanId: outbox.loanId, stillApplies };
+  }
+  throw appError("INVALID_INPUT", "Malformed key.");
+}
+
+// ---------------------------------------------------------------------------
 // Workflow 2: overdue reminders
 // ---------------------------------------------------------------------------
 
@@ -104,8 +165,8 @@ const vResult = {
  * One page of overdue loans as of `asOf`, minus the ones already reminded that
  * day. Paginated by cursor over the index, so a page that is entirely
  * "already reminded" still advances, and no loan can be starved by the others.
- * Only the fields a reminder needs: borrower first name and email, tool name,
- * due date. No lender data.
+ * Only what a reminder needs: the key, borrower first name and email, tool
+ * name, due date. No lender data, no separate loan id (it's in the key).
  */
 export const overdueLoans = internalQuery({
   args: { asOf: v.string(), paginationOpts: paginationOptsValidator },
@@ -126,12 +187,11 @@ export const overdueLoans = internalQuery({
 
       const [tool, borrower] = await Promise.all([ctx.db.get(loan.toolId), ctx.db.get(loan.borrowerId)]);
       loans.push({
-        loanId: loan._id,
         reminderKey: key,
         toolName: tool?.name ?? "the tool",
         dueDate: loan.endDate,
         daysOverdue: daysBetween(loan.endDate, asOf),
-        borrower: { firstName: firstName(borrower?.name ?? ""), email: borrower?.email ?? null },
+        borrower: { firstName: publicNameOf(borrower), email: borrower?.email ?? null },
       });
     }
     return { loans, cursor: page.continueCursor, isDone: page.isDone };
@@ -141,19 +201,10 @@ export const overdueLoans = internalQuery({
 export const claimReminder = internalMutation({
   args: { reminderKey: v.string(), runId: v.string() },
   handler: async (ctx, { reminderKey: key, runId }) => {
-    const match = /^reminder:([^:]+):(\d{4}-\d{2}-\d{2})$/.exec(key);
-    const loanId = match ? ctx.db.normalizeId("loans", match[1]) : null;
-    if (!match || !loanId) throw appError("INVALID_INPUT", "Malformed reminderKey.");
-
-    // The day comes from the server, never from the key: a run that crosses
-    // midnight (or a forged future key) can't claim a reminder for another day.
-    if (match[2] !== toIsoDate(Date.now())) return { claimed: false, reason: "stale_date" as const };
-
-    const loan = await ctx.db.get(loanId);
-    if (!loan) throw appError("NOT_FOUND", "Loan not found.");
-    if (!isOverdue(loan, match[2])) return { claimed: false, reason: "not_overdue" as const };
-
-    return claim(ctx, key, runId, { kind: "overdue_reminder", loanId });
+    const target = await resolveKey(ctx, key);
+    if (target.kind !== "overdue_reminder") throw appError("INVALID_INPUT", "Malformed reminderKey.");
+    if (target.stillApplies) return { claimed: false, reason: target.stillApplies };
+    return claim(ctx, key, runId, { kind: target.kind, loanId: target.loanId });
   },
 });
 
@@ -166,37 +217,65 @@ export const recordReminderResult = internalMutation({
 // Workflow 1: request notifications
 // ---------------------------------------------------------------------------
 
-/** The loan status each event announces. If the loan moved on, the message is obsolete. */
-const ANNOUNCES: Record<LoanEventType, LoanStatus> = {
-  "loan.requested": "pending",
-  "loan.approved": "approved",
-  "loan.declined": "declined",
-  "loan.cancelled": "cancelled",
-  "loan.returned": "returned",
-};
-
 export const claimNotification = internalMutation({
   args: { eventId: v.string(), runId: v.string() },
   handler: async (ctx, { eventId, runId }) => {
-    const outbox: Doc<"outbox"> | null = await ctx.db
-      .query("outbox")
-      .withIndex("by_event", (q) => q.eq("eventId", eventId))
-      .unique();
-    if (!outbox) throw appError("NOT_FOUND", "Unknown eventId.");
-
-    // A retried "loan.requested" must not reach the lender after the borrower
-    // already cancelled: messages that no longer match the loan are dropped.
-    const loan = await ctx.db.get(outbox.loanId);
-    if (!loan || loan.status !== ANNOUNCES[outbox.type]) {
-      return { claimed: false, reason: "superseded" as const };
-    }
-    return claim(ctx, `notify:${eventId}`, runId, { kind: "request_notification", loanId: outbox.loanId });
+    const target = await resolveKey(ctx, `notify:${eventId}`);
+    if (target.stillApplies) return { claimed: false, reason: target.stillApplies };
+    return claim(ctx, `notify:${eventId}`, runId, { kind: target.kind, loanId: target.loanId });
   },
 });
 
 export const recordNotificationResult = internalMutation({
   args: { eventId: v.string(), ...vResult },
   handler: async (ctx, { eventId, ...result }) => recordResult(ctx, `notify:${eventId}`, "request_notification", result),
+});
+
+// ---------------------------------------------------------------------------
+// The mock channel (both workflows)
+// ---------------------------------------------------------------------------
+
+/**
+ * Delivers a message through the mock channel and records it as sent, in one
+ * transaction. Exactly-once: a duplicate call is acknowledged without a second
+ * message, a caller without the live lease delivers nothing, and a message
+ * that stopped applying (day over, loan moved on) is not delivered.
+ */
+export const deliverMock = internalMutation({
+  args: {
+    key: v.string(),
+    claimToken: v.string(),
+    to: v.string(),
+    subject: v.string(),
+    text: v.string(),
+  },
+  handler: async (ctx, { key, claimToken, to, subject, text }) => {
+    const existing = await findByKey(ctx, key);
+    if (!existing) throw appError("NOT_FOUND", "Unknown key. Claim it first.");
+    if (existing.status === "sent") return { delivered: false, reason: "already_sent" as const };
+    if (existing.claimToken !== claimToken || !leaseIsLive(existing, Date.now())) {
+      return { delivered: false, reason: "lease_lost" as const };
+    }
+    const target = await resolveKey(ctx, key);
+    if (target.stillApplies) {
+      await ctx.db.patch(existing._id, { status: "failed", at: Date.now(), detail: `not delivered: ${target.stillApplies}` });
+      return { delivered: false, reason: target.stillApplies };
+    }
+    if (!to.includes("@")) throw appError("INVALID_INPUT", "Recipient has no email address.");
+
+    const at = Date.now();
+    await ctx.db.insert("messages", {
+      key,
+      kind: target.kind,
+      loanId: target.loanId,
+      to: to.slice(0, 320),
+      subject: subject.slice(0, 200),
+      text: text.slice(0, 2000),
+      at,
+    });
+    await ctx.db.patch(existing._id, { status: "sent", at, channel: "mock", detail: undefined });
+    return { delivered: true, reason: null };
+  },
 });
 
 // ---------------------------------------------------------------------------

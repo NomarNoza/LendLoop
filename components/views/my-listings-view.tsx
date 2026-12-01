@@ -1,6 +1,5 @@
 "use client";
 
-import { useQuery } from "convex/react";
 import { PackageOpen } from "lucide-react";
 import Link from "next/link";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -11,12 +10,13 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useStableQuery } from "@/hooks/use-stable-query";
 import { useUtcToday } from "@/hooks/use-utc-today";
 import { categoryLabel, conditionLabel, formatRange } from "@/lib/format";
 
 export function MyListingsView() {
   const today = useUtcToday();
-  const tools = useQuery(api.tools.myListings, today ? { today } : "skip");
+  const tools = useStableQuery(api.tools.myListings, today ? { today } : "skip");
   const remove = useConvexAction(api.tools.remove);
 
   return (
@@ -34,7 +34,7 @@ export function MyListingsView() {
             <li key={tool._id} className="flex flex-col gap-3 rounded-xl border bg-card p-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <h2 className="font-medium">{tool.name}</h2>
+                  <h2 className="min-w-0 font-medium [overflow-wrap:anywhere]">{tool.name}</h2>
                   <AvailabilityBadge
                     status={tool.availability.status}
                     dueBack={tool.availability.dueBack}

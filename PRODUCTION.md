@@ -14,7 +14,7 @@ The take-home is built to be correct and safe from day one. These are the change
 - **Pin and upgrade deliberately.** Pin the image digest, track n8n release notes, and test workflows in staging before upgrading.
 - **Keep workflows in git.** Use n8n source control (or a CI job that imports `n8n/workflows/*.json`) so production always matches the repo, and run a secret-scan check on every export.
 - **Put n8n behind HTTPS** on a private network or an allowlist. Expose only `/webhook/*`, and keep the editor behind SSO.
-- **Use a real channel:** transactional email (Postmark, Resend or SES) with a verified domain, SPF/DKIM/DMARC, and an unsubscribe and notification-preference page. Respect quiet hours for reminders.
+- **Use a real channel:** transactional email with a verified domain, SPF/DKIM/DMARC, and an unsubscribe and notification-preference page. Pick a provider whose send API enforces an idempotency key (pass the message key), or keep the claim-then-record pattern the mock mailbox uses. Respect quiet hours for reminders.
 
 ## Reliability and observability
 - **Alert on the signals that matter:**

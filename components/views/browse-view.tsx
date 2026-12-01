@@ -1,6 +1,5 @@
 "use client";
 
-import { useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { SearchX, Trash2 } from "lucide-react";
 import { useState } from "react";
@@ -13,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { api } from "@/convex/_generated/api";
 import { CATEGORIES, type Category } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useStableQuery } from "@/hooks/use-stable-query";
 import { useUtcToday } from "@/hooks/use-utc-today";
 import { useViewer } from "@/hooks/use-viewer";
 import { categoryLabel, conditionLabel, formatRange } from "@/lib/format";
@@ -23,7 +23,7 @@ type Tool = FunctionReturnType<typeof api.tools.list>[number];
 export function BrowseView() {
   const [category, setCategory] = useState<Category | undefined>(undefined);
   const today = useUtcToday();
-  const tools = useQuery(api.tools.list, today ? { category, today } : "skip");
+  const tools = useStableQuery(api.tools.list, today ? { category, today } : "skip");
 
   return (
     <>
@@ -84,7 +84,7 @@ function ToolCard({ tool }: { tool: Tool }) {
   return (
     <li className="flex flex-col rounded-xl border bg-card p-4">
       <div className="flex items-start justify-between gap-3">
-        <h2 className="font-medium leading-snug">{tool.name}</h2>
+        <h2 className="min-w-0 font-medium leading-snug [overflow-wrap:anywhere]">{tool.name}</h2>
         <AvailabilityBadge
                     status={tool.availability.status}
                     dueBack={tool.availability.dueBack}
@@ -95,7 +95,7 @@ function ToolCard({ tool }: { tool: Tool }) {
         <Badge variant="secondary">{categoryLabel(tool.category)}</Badge>
         <span>{conditionLabel(tool.condition)}</span>
       </div>
-      {tool.description && <p className="mt-3 text-sm text-pretty text-muted-foreground">{tool.description}</p>}
+      {tool.description && <p className="mt-3 text-sm text-pretty text-muted-foreground [overflow-wrap:anywhere]">{tool.description}</p>}
       {tool.availability.upcoming.length > 0 && (
         <p className="mt-2 text-xs text-muted-foreground">
           Booked {tool.availability.upcoming.map((b) => formatRange(b.startDate, b.endDate)).join(", ")}

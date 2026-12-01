@@ -10,7 +10,8 @@
  *   Convex -> n8n (single webhook):     `${timestamp}.${rawBody}`
  *   n8n -> Convex (several endpoints):  `${timestamp}.${METHOD}.${pathAndQuery}.${rawBody}`
  *   Binding method, path and query string stops a signed request for one
- *   endpoint (or one page) from being replayed against another. The timestamp window limits replays in time, and
+ *   endpoint (or one page) from being replayed against another. Signatures
+ *   cover the exact body bytes received, not a decoded/re-encoded copy. The timestamp window limits replays in time, and
  *   idempotency keys make a replay inside the window harmless.
  */
 
@@ -41,9 +42,21 @@ function fromHex(hex: string): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-export async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+type Bytes = Uint8Array<ArrayBuffer>;
+const asBytes = (m: string | Bytes): Bytes => (typeof m === "string" ? encoder.encode(m) : m);
+
+/** Concatenates a text prefix with the exact body bytes (the body is never re-encoded). */
+export function withBody(prefix: string, body: Bytes): Bytes {
+  const head = encoder.encode(prefix);
+  const out = new Uint8Array(head.length + body.length);
+  out.set(head, 0);
+  out.set(body, head.length);
+  return out;
+}
+
+export async function hmacSha256Hex(secret: string, message: string | Bytes): Promise<string> {
   const key = await importKey(secret);
-  return toHex(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+  return toHex(await crypto.subtle.sign("HMAC", key, asBytes(message)));
 }
 
 /** `pathAndQuery` is the request path plus its query string, e.g. "/n8n/overdue-loans?cursor=abc". */
@@ -65,7 +78,8 @@ export async function verifySignature(opts: {
   secret: string;
   timestamp: string | null;
   signature: string | null;
-  stringToSign: (timestamp: string) => string;
+  /** The signed message for this timestamp: text, or prefix + exact body bytes (see `withBody`). */
+  stringToSign: (timestamp: string) => string | Bytes;
   nowMs: number;
 }): Promise<VerifyResult> {
   const { secret, timestamp, signature, nowMs } = opts;
@@ -81,7 +95,7 @@ export async function verifySignature(opts: {
     "HMAC",
     key,
     fromHex(match[1]),
-    encoder.encode(opts.stringToSign(timestamp)),
+    asBytes(opts.stringToSign(timestamp)),
   );
   return valid ? { ok: true } : { ok: false, reason: "signature mismatch" };
 }

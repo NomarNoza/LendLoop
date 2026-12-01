@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -53,24 +53,32 @@ export function RequestDialog({
   const [open, setOpen] = useState(false);
   const [range, setRange] = useState<Range>({ startDate: "", endDate: "" });
   const request = useConvexAction(api.loans.request);
+  // Each opening is a session; a request only closes the session that sent it.
+  const session = useRef(0);
   const today = todayIso();
+  const latestStart = addDays(today, LIMITS.maxLeadDays);
 
   const { startDate, endDate } = range;
   const days = startDate && endDate ? daysBetween(startDate, endDate) + 1 : 0;
   const tooLong = days > LIMITS.maxLoanDays;
   const conflict = startDate && endDate ? booked.find((b) => rangesOverlap(b, range)) : undefined;
+  const fullyBooked = startDate > latestStart;
 
   function onOpenChange(next: boolean) {
-    // Don't close (or reset) the form while a request is in flight.
-    if (!next && request.pending) return;
-    if (next) setRange(firstFreeRange(booked, todayIso()));
+    // Closing is always allowed (even mid-request, e.g. offline): the request
+    // still completes, and its toast says so.
+    if (next) {
+      session.current += 1;
+      setRange(firstFreeRange(booked, todayIso()));
+    }
     setOpen(next);
   }
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault();
+    const sentFrom = session.current;
     const ok = await request.execute({ toolId, startDate, endDate }, `Request sent to ${ownerName}`);
-    if (ok) setOpen(false);
+    if (ok && session.current === sentFrom) setOpen(false);
   }
 
   return (
@@ -96,7 +104,7 @@ export function RequestDialog({
                 type="date"
                 required
                 min={today}
-                max={addDays(today, LIMITS.maxLeadDays)}
+                max={latestStart}
                 value={startDate}
                 aria-invalid={conflict ? true : undefined}
                 aria-describedby="range-status"
@@ -123,8 +131,10 @@ export function RequestDialog({
             </div>
           </div>
 
-          <p id="range-status" role="status" className={tooLong || conflict ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>
-            {tooLong
+          <p id="range-status" role="status" className={tooLong || conflict || fullyBooked ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>
+            {fullyBooked
+              ? `Fully booked for the next ${LIMITS.maxLeadDays} days. Check back later.`
+              : tooLong
               ? `That's ${days} days. The limit is ${LIMITS.maxLoanDays}.`
               : conflict
                 ? `Those dates overlap a booking (${formatRange(conflict.startDate, conflict.endDate)}).`
@@ -150,10 +160,10 @@ export function RequestDialog({
           )}
 
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={request.pending} onClick={() => onOpenChange(false)}>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={request.pending || tooLong || Boolean(conflict)}>
+            <Button type="submit" disabled={request.pending || tooLong || fullyBooked || Boolean(conflict)}>
               {request.pending ? "Sending…" : "Send request"}
             </Button>
           </DialogFooter>

@@ -4,12 +4,12 @@
  */
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../convex/_generated/api";
-import { day, drill, expectCode, setup, signIn } from "./setup";
+import { day, drill, expectCode, pinClock, setup, signIn } from "./setup";
 
 vi.stubEnv("N8N_LOAN_EVENTS_URL", "");
 // Loan changes schedule outbox deliveries; keep them from running on real timers.
 beforeEach(() => {
-  vi.useFakeTimers();
+  pinClock();
 });
 
 async function world() {
@@ -138,14 +138,44 @@ describe("admin", () => {
     expect((await bo.as.query(api.users.me, {}))?.role).toBe("admin");
   });
 
-  test("an email address never becomes the public display name", async () => {
-    const { t, cy, toolId } = await world();
+  test("neighbors only ever see a given name, never an email, handle or surname", async () => {
+    const { t, cy } = await world();
+    // No name at all: "Neighbor", not the email's local part.
     const anon = t.withIdentity({ tokenIdentifier: "https://clerk.test|anon", subject: "anon", email: "ana.garcia+private@example.com" });
     await anon.mutation(api.users.store, {});
-    const me = await anon.query(api.users.me, {});
-    expect(me).toMatchObject({ name: "Neighbor", firstName: "Neighbor" });
-    // And other users only ever see first names, never handles.
-    await anon.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(2) });
-    expect(JSON.stringify(await cy.as.query(api.tools.list, {}))).not.toContain("ana.garcia");
+    expect(await anon.query(api.users.me, {})).toMatchObject({ name: "Neighbor", firstName: "Neighbor" });
+    // Surname only: still "Neighbor" for other people.
+    const garcia = t.withIdentity({ tokenIdentifier: "https://clerk.test|garcia", subject: "garcia", familyName: "Garcia", email: "g@example.com" });
+    await garcia.mutation(api.users.store, {});
+    await garcia.mutation(api.tools.create, { ...drill, name: "Ladder of G" });
+    await anon.mutation(api.tools.create, { ...drill, name: "Tent of A" });
+    // A legacy row whose stored name was derived from the email, before this fix.
+    const legacy = await t.run((ctx) =>
+      ctx.db.insert("users", { tokenIdentifier: "https://clerk.test|legacy", name: "luis.ortega", email: "luis.ortega@example.com", role: "user", trustedLender: false }),
+    );
+    await t.run((ctx) => ctx.db.insert("tools", { ownerId: legacy, name: "Legacy saw", category: "power_tools", condition: "good", description: "x" }));
+
+    const seen = await cy.as.query(api.tools.list, {});
+    const owners = Object.fromEntries(seen.map((tool) => [tool.name, tool.owner.firstName]));
+    expect(owners["Ladder of G"]).toBe("Neighbor");
+    expect(owners["Tent of A"]).toBe("Neighbor");
+    expect(owners["Legacy saw"]).toBe("Neighbor");
+    const json = JSON.stringify(seen);
+    for (const leak of ["ana.garcia", "Garcia", "luis.ortega", "@"]) expect(json).not.toContain(leak);
+  });
+
+  test("a real given name that matches the email's local part is still shown", async () => {
+    const { t, cy } = await world();
+    const luis = t.withIdentity({ tokenIdentifier: "https://clerk.test|luis", subject: "luis", givenName: "Luis", name: "Luis Ortega", email: "luis@example.com" });
+    await luis.mutation(api.users.store, {});
+    await luis.mutation(api.tools.create, { ...drill, name: "Luis's ladder" });
+    const tool = (await cy.as.query(api.tools.list, {})).find((x) => x.name === "Luis's ladder");
+    expect(tool?.owner.firstName).toBe("Luis");
+  });
+
+  test("the admin user directory carries no email addresses", async () => {
+    const { admin } = await world();
+    const users = await admin.as.query(api.admin.listUsers, {});
+    expect(JSON.stringify(users)).not.toContain("@");
   });
 });

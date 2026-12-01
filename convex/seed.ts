@@ -4,13 +4,14 @@
  *   npx convex run seed:demo
  *   npx convex run seed:demo '{"borrowerEmail":"you@example.com"}'
  *
- * Safe to run more than once.
- *
  * With `borrowerEmail` (a user who has signed in once), that user also gets an
- * overdue loan and a pending request on one of their own listings, so every
- * view and both n8n workflows have something to show.
+ * overdue loan on a lantern of their own and a pending request on a listing of
+ * their own, so every view and both n8n workflows have something to show.
  *
- * Seed neighbors use fake token identifiers, so nobody can sign in as them.
+ * Idempotent: every fixture has a stable `seedKey`, so re-running the seed (for
+ * the same or another user, even after renaming a fixture) adds nothing twice
+ * and never double-books a tool. Seed neighbors use fake token identifiers, so
+ * nobody can sign in as them.
  */
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
@@ -20,12 +21,15 @@ import { toIsoDate, type Category, type Condition } from "./lib/domain";
 const day = (offset: number) => toIsoDate(Date.now() + offset * 86_400_000);
 
 const NEIGHBORS = [
-  { key: "maya", name: "Maya Chen", trustedLender: true },
-  { key: "luis", name: "Luis Ortega", trustedLender: false },
-  { key: "priya", name: "Priya Nair", trustedLender: false },
+  { key: "maya", name: "Maya Chen", publicName: "Maya", trustedLender: true },
+  { key: "luis", name: "Luis Ortega", publicName: "Luis", trustedLender: false },
+  { key: "priya", name: "Priya Nair", publicName: "Priya", trustedLender: false },
 ] as const;
+type NeighborKey = (typeof NEIGHBORS)[number]["key"];
 
-const TOOLS: { owner: (typeof NEIGHBORS)[number]["key"]; name: string; category: Category; condition: Condition; description: string }[] = [
+type Fixture = { seedKey: string; owner: Id<"users">; name: string; category: Category; condition: Condition; description: string };
+
+const TOOLS: { owner: NeighborKey; name: string; category: Category; condition: Condition; description: string }[] = [
   { owner: "maya", name: "Cordless drill (18V)", category: "power_tools", condition: "like_new", description: "Two batteries, charger and a basic bit set." },
   { owner: "maya", name: "4-person tent", category: "camping", condition: "good", description: "Easy setup, rain fly included. Please dry before returning." },
   { owner: "maya", name: "Stand mixer", category: "kitchen", condition: "good", description: "With dough hook, whisk and paddle." },
@@ -46,30 +50,47 @@ async function upsertNeighbor(ctx: MutationCtx, n: (typeof NEIGHBORS)[number]) {
   return ctx.db.insert("users", {
     tokenIdentifier,
     name: n.name,
+    publicName: n.publicName,
     email: `${n.key}@lendloop.example`,
     role: "user",
     trustedLender: n.trustedLender,
   });
 }
 
+/** Inserts the fixture once; returns its id and whether it was just created. */
+async function ensureTool(ctx: MutationCtx, f: Fixture) {
+  const existing = await ctx.db
+    .query("tools")
+    .withIndex("by_seed_key", (q) => q.eq("seedKey", f.seedKey))
+    .unique();
+  if (existing) return { toolId: existing._id, created: false };
+  const toolId = await ctx.db.insert("tools", {
+    ownerId: f.owner,
+    name: f.name,
+    category: f.category,
+    condition: f.condition,
+    description: f.description,
+    seedKey: f.seedKey,
+  });
+  return { toolId, created: true };
+}
+
 export const demo = internalMutation({
   args: { borrowerEmail: v.optional(v.string()) },
   handler: async (ctx, { borrowerEmail }) => {
-    const ids = {} as Record<(typeof NEIGHBORS)[number]["key"], Id<"users">>;
+    const ids = {} as Record<NeighborKey, Id<"users">>;
     for (const n of NEIGHBORS) ids[n.key] = await upsertNeighbor(ctx, n);
 
-    const existingTools = await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", ids.maya)).first();
     const toolIds: Record<string, Id<"tools">> = {};
-    if (!existingTools) {
-      for (const t of TOOLS) {
-        toolIds[t.name] = await ctx.db.insert("tools", {
-          ownerId: ids[t.owner],
-          name: t.name,
-          category: t.category,
-          condition: t.condition,
-          description: t.description,
-        });
-      }
+    let createdTools = 0;
+    for (const t of TOOLS) {
+      const { toolId, created } = await ensureTool(ctx, { ...t, owner: ids[t.owner], seedKey: `demo:${t.name}` });
+      toolIds[t.name] = toolId;
+      if (created) createdTools++;
+    }
+
+    // Base loans only on the first run (they hang off tools created just now).
+    if (createdTools === TOOLS.length) {
       const loan = (tool: string, borrower: Id<"users">, lender: Id<"users">, start: number, end: number, status: "pending" | "approved" | "returned") =>
         ctx.db.insert("loans", {
           toolId: toolIds[tool],
@@ -94,13 +115,19 @@ export const demo = internalMutation({
         .withIndex("by_email", (q) => q.eq("email", borrowerEmail.toLowerCase()))
         .unique();
       if (!me) throw new Error(`No user with email ${borrowerEmail}. Sign in to the app once first.`);
-      // Idempotent: re-running the seed for the same user adds nothing new.
-      const mayaTools = await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", ids.maya)).collect();
-      const tentId = mayaTools.find((t) => t.name === "4-person tent")?._id;
-      const myLoans = await ctx.db.query("loans").withIndex("by_borrower", (q) => q.eq("borrowerId", me._id)).collect();
-      if (tentId && !myLoans.some((l) => l.toolId === tentId)) {
+
+      // A dedicated lantern per user, so two users' overdue demo loans never share a tool.
+      const lantern = await ensureTool(ctx, {
+        seedKey: `personal:${me._id}:lantern`,
+        owner: ids.maya,
+        name: "Camping lantern",
+        category: "camping",
+        condition: "good",
+        description: "Rechargeable, about 8 hours on full brightness.",
+      });
+      if (lantern.created) {
         await ctx.db.insert("loans", {
-          toolId: tentId,
+          toolId: lantern.toolId,
           lenderId: ids.maya,
           borrowerId: me._id,
           startDate: day(-5),
@@ -109,17 +136,18 @@ export const demo = internalMutation({
           decidedAt: Date.now(),
         });
       }
-      const myTools = await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", me._id)).collect();
-      if (!myTools.some((t) => t.name === "Circular saw" && t.removedAt === undefined)) {
-        const myToolId = await ctx.db.insert("tools", {
-          ownerId: me._id,
-          name: "Circular saw",
-          category: "power_tools",
-          condition: "good",
-          description: "Blade guard works, safety glasses included.",
-        });
+
+      const saw = await ensureTool(ctx, {
+        seedKey: `personal:${me._id}:saw`,
+        owner: me._id,
+        name: "Circular saw",
+        category: "power_tools",
+        condition: "good",
+        description: "Blade guard works, safety glasses included.",
+      });
+      if (saw.created) {
         await ctx.db.insert("loans", {
-          toolId: myToolId,
+          toolId: saw.toolId,
           lenderId: me._id,
           borrowerId: ids.luis,
           startDate: day(1),
@@ -127,9 +155,9 @@ export const demo = internalMutation({
           status: "pending",
         });
       }
-      personal = { overdueLoanFor: me.name, pendingRequestOn: "Circular saw" };
+      personal = { overdueLoanOn: "Camping lantern", pendingRequestOn: "Circular saw", created: lantern.created || saw.created };
     }
 
-    return { neighbors: Object.keys(ids).length, seededTools: !existingTools, personal };
+    return { neighbors: NEIGHBORS.length, createdTools, personal };
   },
 });

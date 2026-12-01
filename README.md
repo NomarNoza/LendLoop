@@ -89,8 +89,9 @@ flowchart LR
 | `users` | Clerk identity → profile, `role: "admin" \| "user"`, `trustedLender` |
 | `tools` | Listings. Soft-deleted (`removedAt`) so loan history stays intact. |
 | `loans` | Requests and loans: `pending → approved \| declined \| cancelled`, then `approved → returned`. *Overdue* is derived (`approved` and `endDate < today`), never stored. |
-| `outbox` | Transactional outbox for Convex → n8n webhooks: exact signed body, attempts, last error |
-| `automationEvents` | What n8n reported back (notifications, reminders, workflow errors), unique per `idempotencyKey` |
+| `outbox` | Transactional outbox for Convex → n8n webhooks: event type, recipient role, attempts and the lease generation (the payload is built per attempt) |
+| `automationEvents` | One row per message key (notification, reminder) or workflow error: claim lease, issued tokens, final status |
+| `messages` | The mock channel's mailbox: one row per delivered message, written atomically with its `sent` status |
 
 Dates are calendar dates (`YYYY-MM-DD`, UTC), so they compare as strings and Convex, n8n and the browser agree on what "today" is.
 
@@ -98,7 +99,7 @@ Dates are calendar dates (`YYYY-MM-DD`, UTC), so they compare as strings and Con
 
 ## Local setup
 
-Prerequisites: **Node 22.12+** (the Convex CLI and Vitest require it), **pnpm**, **Docker Desktop**, and a free **Clerk** account. A Convex account is optional, because Convex can run a local backend.
+Prerequisites: **Node 22 (22.12 or later) or Node 24 LTS** (the Convex CLI and Vitest require it), **pnpm**, **Docker Desktop**, and a free **Clerk** account. A Convex account is optional, because Convex can run a local backend.
 
 ### 1. Install
 
@@ -121,13 +122,17 @@ It writes `CONVEX_DEPLOYMENT`, `NEXT_PUBLIC_CONVEX_URL` and `NEXT_PUBLIC_CONVEX_
 ### 3. Clerk
 
 1. Create an application in the [Clerk dashboard](https://dashboard.clerk.com).
-2. Enable the Convex integration (**Configure → Integrations → Convex**). This creates the `convex` JWT template. Copy the **Frontend API URL**.
-3. Copy the API keys into `.env.local` (see `.env.example`):
+2. Enable the Convex integration (**Configure → Developer → Integrations → Convex**). This adds `aud: "convex"` to the session token. Copy the **Frontend API URL**.
+3. Under **Developer → Sessions → Customize session token**, add the claims LendLoop reads. Neighbors only ever see `given_name`; without it they see "Neighbor".
+   ```json
+   { "aud": "convex", "email": "{{user.primary_email_address}}", "name": "{{user.full_name}}", "given_name": "{{user.first_name}}" }
+   ```
+4. Copy the API keys into `.env.local` (see `.env.example`):
    ```
    NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_...
    CLERK_SECRET_KEY=sk_test_...
    ```
-4. Tell Convex which issuer to trust:
+5. Tell Convex which issuer to trust:
    ```bash
    npx convex env set CLERK_JWT_ISSUER_DOMAIN https://<your-app>.clerk.accounts.dev
    ```
@@ -180,16 +185,16 @@ npx convex run users:setRole '{"userId":"<userId>","role":"admin"}'
 npx convex run seed:demo '{"borrowerEmail":"you@example.com"}'        # safe to re-run
 ```
 
-The seed adds three neighbors (one Trusted Lender), eight tools, and a mix of loans. It also gives you one **overdue** loan and one **pending request** on a listing of your own.
+The seed adds three neighbors (one Trusted Lender), eight tools, and a mix of loans. It also gives you one **overdue** loan (a camping lantern of your own) and one **pending request** on a listing of your own. Every fixture has a stable `seedKey`, so re-running it never duplicates or double-books anything.
 
 ### 7. See the automations work
 
-- **Request notification:** request a tool or approve a request. `docker compose logs -f n8n` prints the mock notification, and the loan shows "Notification sent just now".
+- **Request notification:** request a tool or approve a request. The message lands in the `messages` mailbox table (`npx convex data messages`), `docker compose logs -f n8n` prints it, and the loan shows "Notification sent just now".
 - **Overdue reminders:** trigger the daily workflow now:
   ```bash
   docker compose exec -e N8N_RUNNERS_BROKER_PORT=5690 n8n n8n execute --id=lendloopOverdue1
   ```
-  Your overdue loan shows "Reminder sent to you just now". Run it again and nothing is sent, because it's idempotent.
+  If you imported through the UI, open the workflow and click *Run now (testing)* instead, since its id differs. Your overdue loan shows "Reminder sent to you just now". Run it again and nothing is sent, because it's idempotent.
 - **Failure path:** stop n8n (`docker compose stop n8n`) and approve something. The admin panel shows the delivery retrying, then failed after 5 attempts with a **Retry** button.
 
 ---
@@ -256,9 +261,11 @@ Three workflows, exported in `n8n/workflows/`:
 
 | File | Trigger | What it does |
 |---|---|---|
-| `01-loan-event-notifications.json` | Webhook `POST /webhook/lendloop/loan-events` | Verifies the signature, claims the event in Convex, notifies the recipient, reports the result |
-| `02-overdue-reminders.json` | Schedule, daily 09:00 UTC (plus a manual trigger) | Fetches overdue loans, then claims, sends and reports each reminder |
-| `03-error-handler.json` | Error Trigger (set as the error workflow of 1 and 2) | Reports the failed run to Convex (shown to admins) and raises an alert |
+| `01-loan-event-notifications.json` | Webhook `POST /webhook/lendloop/loan-events` | Verifies the signature over the raw bytes, claims the event, delivers it (mock mailbox), answers with a JSON acknowledgement |
+| `02-overdue-reminders.json` | Schedule: 09:00 UTC daily, with hourly catch-up runs until 12:00 (plus a manual trigger) | Pages through overdue loans, then claims and delivers each reminder independently. A summary fails the run if any loan couldn't be processed. |
+| `03-error-handler.json` | Error Trigger (set as the error workflow of 1 and 2) | Raises the alert first, then records the failed run in Convex (shown to admins) |
+
+Every Code node that talks to Convex signs **each attempt** freshly and retries transient failures itself, so a retried call never travels with an expired signature.
 
 ### Request notification (Convex → n8n)
 
@@ -271,76 +278,75 @@ sequenceDiagram
   participant H as Convex HTTP actions
   M->>O: insert event (same transaction as status change)
   M->>A: schedule
+  A->>O: take lease, count attempt, build payload from current data
   A->>W: POST body + X-LendLoop-Timestamp + X-LendLoop-Signature
-  W->>W: verify HMAC over raw body, 5 min window (else 401)
-  W->>H: POST /n8n/notifications/claim {eventId, runId} (signed)
-  alt already sent / superseded by a later status
-    H-->>W: claimed=false
-    W-->>A: 200 (skipped)
-  else another run holds the claim
-    H-->>W: claimed=false, in_progress
-    W-->>A: 503 (Convex retries later)
-  else claimed
-    H-->>W: claimed=true, claimToken
-    W->>W: compose + send (mock channel, idempotency key = notify:eventId)
-    W->>H: POST /n8n/notifications/result {eventId, claimToken, sent|failed}
-    W-->>A: 200 (or 502 if sending failed)
+  W->>W: verify HMAC over the raw body bytes, 5 min window (else 401)
+  W->>H: POST /n8n/notifications/claim {eventId, runId}
+  alt already sent, or superseded by a later status
+    W-->>A: 200 {ok:true, skipped}
+  else another run holds a live claim
+    W-->>A: 503 (retry later)
+  else claimed (claimToken)
+    W->>H: POST /n8n/deliveries {key, claimToken, to, subject, text}
+    Note over H: mock mailbox: insert message + mark sent, one transaction,<br/>only with the live lease, only if the loan still matches
+    W-->>A: 200 {ok:true}, or 503 if the lease was lost, or 502 if delivery failed
   end
-  A->>O: sent, or retry with backoff (30s, 2m, 10m, 30m) up to 5 tries, then failed
+  A->>O: sent only on the JSON acknowledgement; else retry (30s, 2m, 10m, 30m), then failed
 ```
 
 ### Overdue reminders (n8n → Convex)
 
 ```mermaid
 sequenceDiagram
-  participant S as n8n WF2 (daily)
+  participant S as n8n WF2
   participant H as Convex HTTP actions
-  loop every page until isDone
-    S->>H: GET /n8n/overdue-loans?cursor=... (signed, incl. query string)
-    H-->>S: {loans: [{loanId, reminderKey, toolName, dueDate, daysOverdue, borrower{firstName,email}}], cursor, isDone}
+  loop every page until isDone (restart if the UTC day changes: 409)
+    S->>H: GET /n8n/overdue-loans?asOf=…&cursor=… (signed, incl. query string)
+    H-->>S: {asOf, loans: [{reminderKey, toolName, dueDate, daysOverdue, borrower{firstName,email}}], cursor, isDone}
   end
-  loop each loan (one item at a time)
+  loop each loan, independently
     S->>H: POST /n8n/reminders/claim {reminderKey, runId}
     alt claimed
-      S->>S: compose + send reminder (idempotency key = reminderKey)
-      S->>H: POST /n8n/reminders/result {reminderKey, claimToken, sent|failed}
-    else already sent today / in flight / returned / not today's key
+      S->>H: POST /n8n/deliveries (mock mailbox: deliver + record atomically)
+    else already sent today / in flight / returned / not today
       S->>S: skip
     end
   end
+  S->>S: Summary: fail the run (-> WF3) if any loan couldn't be processed
 ```
 
 ### Reliability decisions
 
 - **Transactional outbox.** The event row is written in the same Convex transaction as the status change. A notification exists if and only if the change committed, and a crash between "save" and "call n8n" can't lose it.
-- **Retries on both sides.**
-  - The Convex outbox retries with exponential backoff (5 attempts). Each attempt takes a 2-minute lease on its row.
-  - Scheduled actions in Convex run at most once. A cron (`convex/crons.ts`) therefore re-queues any pending delivery whose lease or backoff expired, so an action that dies mid-flight doesn't leave it stuck.
-  - n8n HTTP nodes retry 3 times (3s apart), and the overdue fetch retries each page itself.
-  - WF1 replies 2xx only after the work and the write-back are done, or when the message is already sent or obsolete. If another run holds the claim, it replies `503` so Convex retries instead of recording a delivery that never happened.
-- **Idempotency: claim, then send, then report.** Each reminder has a key, `reminder:<loanId>:<YYYY-MM-DD>`, and each notification has `notify:<eventId>`. n8n claims the key in Convex before sending, passing its execution id as `runId`:
-  - If it's already sent, the claim returns `already_sent`.
-  - If another run is sending it, the claim returns `in_progress`. This is a 15-minute lease, so a crashed run can be picked up later.
-  - If the same run repeats its claim (an HTTP retry after a lost response), it gets the same lease and `claimToken` back instead of skipping its own message.
-  - If the loan was returned in the meantime, a reminder gets `not_overdue`, and a notification whose loan moved to another status (a "new request" after the borrower cancelled) gets `superseded`.
-  - The day in a reminder key must be today on the server (`stale_date` otherwise), so a run that crosses midnight, or a forged key, can't send two reminders for one day.
-
-  Results must carry the claim's `claimToken`, and a `failed` from an expired run is ignored, so it can't cancel a newer run's lease. A `sent` is always kept: that message went out. Retries, re-runs and replays can't create duplicate records, and **re-running a workflow is always safe**.
-- **Paging that can't starve.** The overdue endpoint pages by cursor over the index. A page made entirely of loans already reminded today still advances the cursor, so the 501st overdue loan gets its reminder too.
-- **One bad item doesn't stop the batch.** Sending runs per item. A borrower without an email fails only their own reminder, which is written back as `failed`, and the rest continue.
-- **What "exactly once" means here.** Records in Convex are exactly-once. Messages are at-least-once only in one narrow case: n8n crashes after the channel accepted a message but before the result was written, and the lease then expires. Every message therefore carries its key as `idempotencyKey`, and a real channel should forward it to the provider (e.g. Resend's or Postmark's `Idempotency-Key`) to close that gap.
+- **Delivery attempts are owned and counted.**
+  - Each attempt takes a 2-minute lease, gets a generation number, and counts against the 5-attempt budget *when it starts*. An attempt that keeps crashing still ends up `failed` instead of looping.
+  - Only the generation holding the lease can record a failure. A confirmed delivery from any generation wins.
+  - The payload is built at attempt time, so a retry uses the recipient's current email.
+- **Only a real acknowledgement closes a delivery.** Convex marks an event sent only when WF1 answers with its JSON acknowledgement (`{"ok": true}`, optionally `skipped: "already_sent" | "superseded"`). A stray `200` from a wrong URL or a proxy page counts as a failed attempt.
+- **Nothing gets stuck.** Scheduled actions run at most once. A cron (`convex/crons.ts`) re-queues pending deliveries whose lease or backoff expired, selecting due rows through an index, so a crowd of rows waiting in backoff can't hide one.
+- **Idempotency: claim, then deliver.** Each reminder has a key, `reminder:<loanId>:<YYYY-MM-DD>`, and each notification has `notify:<eventId>`. n8n claims the key, passing its execution id as `runId`:
+  - If the message is already sent, the claim returns `already_sent`.
+  - If another run holds a **live** lease (15 minutes), the claim returns `in_progress`. WF1 turns that into a `503` so Convex retries later.
+  - If the same run repeats its claim (an HTTP retry after a lost response), it gets its live lease back. Once a lease has expired, everyone, including that run, gets a fresh lease and token.
+  - The claim also returns `not_overdue` for a loan already returned, `superseded` for a notification whose loan moved on (a "new request" after the borrower cancelled), and `stale_date` for a reminder key whose day isn't today on the server.
+- **The mock channel is exactly-once.** "Sending" means `POST /n8n/deliveries`: Convex inserts the message into its `messages` mailbox and marks the key sent **in one transaction**, only for the caller holding the live lease. At that same moment it re-checks that the message still applies (still today, loan still overdue or still in the announced status). A crash, retry or replay can't produce a second message, and a reminder claimed at 23:59 isn't delivered after midnight.
+- **Results are bound to issued tokens.** A write-back must carry a token Convex issued for that key. A `failed` only counts from the current lease, so a late failure from an expired run can't cancel a newer one. Repeating the same failure changes nothing.
+- **Paging that can't starve or break.** The overdue endpoint pages by cursor over the index, so a page made entirely of loans already reminded today still advances. WF2 follows the cursor until `isDone`, with no silent page cap. Each page carries the first page's `asOf`, and a UTC day change mid-walk returns `409`, so WF2 restarts.
+- **One loan can't strand another.** WF2 claims and delivers each loan independently, catching errors per loan. A borrower without an email fails only their own reminder, recorded as `failed`. If any loan couldn't be processed at all (Convex unreachable), the Summary node fails the run so WF3 alerts. The hourly catch-up runs until 12:00 UTC then retry it; reminders still go out at most once a day.
 - **Nothing fails silently.**
-  - A delivery that exhausts its retries is marked `failed` and listed in Admin → Automation health with a Retry button.
-  - Failed sends are written back as `failed`.
-  - Any n8n run that errors triggers WF3. WF3 raises the alert first, so the alert still fires when Convex is the thing that's down. Then it records the error in Convex, idempotently per execution id (trigger failures get a stable derived id).
+  - A delivery that exhausts its retries is marked `failed` and listed in Admin → Automation health with a Retry button. Deliveries that are retrying or overdue are listed there too.
+  - Any n8n run that errors triggers WF3. WF3 alerts first, so the alert still fires when Convex itself is down, then records the error in Convex idempotently. Trigger failures without an execution id get a stable id hashed from the failure itself.
   - n8n keeps failed executions for 14 days.
 - **Fail closed.** If a secret is missing, Convex answers `503`, n8n throws, and unsigned or stale requests get `401`. The rejection reason is logged and never returned.
 
 ### Swapping the mock channel
 
-The "Send notification (mock)" and "Send reminder (mock)" Code nodes log the message (`docker compose logs n8n`) and keep it in the execution data. To go live, replace each with an Email (SMTP), Slack or Discord node that uses an **n8n credential**. Then:
-- Keep it running once per item, with *On Error → Continue (using error output)*, so failures still get written back as `failed`.
-- Pass the item's `idempotencyKey` to the provider.
+The "Deliver (mock mailbox)" node and the delivery step in "Remind each loan" call `POST /n8n/deliveries`, which makes the mock exactly-once by construction. For a real channel:
+1. Call the provider from n8n with an **n8n credential**. Pass the message `key` as the provider's idempotency key; Resend, for example, documents an `Idempotency-Key` header. Only use a provider whose send API actually enforces one.
+2. Report the outcome to `/n8n/notifications/result` or `/n8n/reminders/result` with the claim token.
+3. Keep *On Error → Continue (using error output)* so failures are written back as `failed`.
+
+Without provider-side idempotency, a crash between the provider accepting a message and the result being recorded could resend it once the lease expires. The mock avoids that by making delivery and record one transaction.
 
 ---
 
@@ -353,7 +359,7 @@ The "Send notification (mock)" and "Send reminder (mock)" Code nodes log the mes
 | Convex → n8n | `${timestamp}.${rawBody}` | Single endpoint. The body carries `eventId` and `type`. |
 | n8n → Convex | `${timestamp}.${METHOD}.${path+query}.${rawBody}` | Several endpoints and paged reads. Binding method, path and query string stops a signature for `/claim` from being replayed on `/result`, or for one page on another. |
 
-Verification checks the timestamp first (±5 minutes) and then the signature, in constant time (`crypto.subtle.verify` in Convex, `crypto.timingSafeEqual` in n8n). n8n verifies against the **raw** request body (the Webhook's *Raw Body* option), not re-serialized JSON. Replays inside the window are harmless because every write is idempotent. Convex reads request bodies as bytes with a hard 16 KB cap, whether or not a `Content-Length` is sent, and verifies the signature before parsing JSON.
+Verification checks the timestamp first (±5 minutes) and then the signature, in constant time (`crypto.subtle.verify` in Convex, `crypto.timingSafeEqual` in n8n). Both sides hash the **exact received bytes**: the Webhook's *Raw Body* buffer in n8n, and the capped byte stream in Convex. They decode JSON only afterwards, so two byte-different bodies (e.g. with and without a BOM) never share a signature. Replays inside the window are harmless because every write is idempotent. Convex reads request bodies as bytes with a hard 16 KB cap, whether or not a `Content-Length` is sent, and verifies the signature before parsing JSON.
 
 **Secrets.**
 - They're kept in `.env.local`, Convex deployment env and `.env.n8n`, all git-ignored. The exported workflow JSON reads them via `$env` and contains none.
@@ -365,10 +371,10 @@ Verification checks the timestamp first (±5 minutes) and then the signature, in
 | Data | Who gets it |
 |---|---|
 | Visitors (public catalog) | Tool **name and category** only, and only tools available today. No ids, owners, descriptions or dates. |
-| Other signed-in users | A lender's **first name** and Trusted badge. Never an email or a full name. Borrowers likewise see only the lender's first name. If Clerk has no name for someone, they show as "Neighbor": the email's local part is never used as a name. |
+| Other signed-in users | A lender's **given name** (Clerk's `given_name`) and Trusted badge. Never an email, a full name or a surname. Borrowers likewise see only the lender's given name. Without a given name, a profile shows as "Neighbor", and legacy names that match the email's local part are masked at read time. |
 | n8n, request notification | `eventId`, `type`, the loan's dates, tool name, and the recipient's role, first name and email (plus a reason code for system cancellations). No loan, user or Clerk ids, no tool description, nothing about the other party. |
-| n8n, overdue reminders | Loan id, reminder key, tool name, due date, days overdue, and the borrower's first name and email. No lender data. |
-| Admins | Full names and emails, because moderating requires them. |
+| n8n, overdue reminders | Reminder key, tool name, due date, days overdue, and the borrower's first name and email. No lender data and no separate loan id. |
+| Admins | Full names, to moderate. No email addresses: nothing an admin does needs them. |
 | Write-backs from n8n | Status, channel and a truncated error (≤300 chars). Request bodies are capped at 16 KB. |
 
 **Other measures.**
@@ -381,23 +387,23 @@ Verification checks the timestamp first (±5 minutes) and then the signature, in
 ## Tests
 
 ```bash
-pnpm test        # vitest + convex-test: 46 tests
+pnpm test        # vitest + convex-test: 54 tests
 pnpm typecheck
 pnpm lint
 ```
 
 | File | Covers |
 |---|---|
-| `tests/rbac.test.ts` | Every row of the permission matrix: visitors, owners vs strangers, lender-only actions, borrower-only cancel, admin-only functions, CLI-only role grant by user id, public catalog exposes only name + category, no emails or email-derived names leak |
-| `tests/loans.test.ts` | Date validation, blank descriptions, state machine (no double decisions), overlap and auto-decline, unreturned overdue loans blocking requests and approvals, no early return of future loans, borrower cancelling a future loan, cap on open requests, availability, the client's "today" re-computing results, category filter, minimal outbox payload |
-| `tests/automation.test.ts` | Unsigned, wrong-secret, stale, path-replayed and page-replayed requests are rejected; fail-closed without a secret; body validation and the byte cap (multibyte); overdue paging (150 loans); the claim protocol (same-run retry gets its lease back, other runs skip, a stale `failed` is ignored, only today's key); returned-before-reminder; results require a claim; a superseded notification is dropped; a signed outbound webhook verifiable by n8n's algorithm; 5 retries then visible failure then admin retry; the sweeper re-queuing a delivery whose action died; error workflow dedupe |
+| `tests/rbac.test.ts` | Every row of the permission matrix: visitors, owners vs strangers, lender-only actions, borrower-only cancel, admin-only functions, CLI-only role grant by user id, public catalog exposes only name + category; neighbors never see an email, handle, surname or legacy email-derived name; the admin directory has no emails |
+| `tests/loans.test.ts` | Date validation, blank descriptions, state machine, overlap and auto-decline, unreturned overdue loans blocking requests and approvals, no early return of future loans, borrower cancelling a future loan, cap on open requests, availability, the server's clock deciding (a wrong client date changes nothing), open loans never hidden by history, filters applied before limits, minimal delivered payload |
+| `tests/automation.test.ts` | An independent HMAC test vector (computed outside this codebase) and the raw-bytes/BOM case; rejected unsigned, stale, path- and page-replayed requests; byte cap; paging across 150 loans and the day-change restart; the claim protocol (same-run live lease, expired lease reissued even to the same run, stale failures ignored, repeated failures no-ops, forged tokens rejected); mailbox exactly-once; no delivery after midnight or after cancellation; stray HTTP 200s rejected; current email on retry; lease generations; crash budget; the sweeper delivering an orphaned row hidden behind 60 rows in backoff; admin retry; error dedupe. The clock is pinned to midday UTC, so nothing flakes near midnight. |
 
 The n8n side was also tested end to end against a local Convex backend with n8n 3.4.1:
 - valid events, a tampered signature and a stale timestamp;
 - an event claimed by another run, which returned `503`, then delivered once that claim was released;
 - a replay of a sent event, which returned `200 skipped`;
 - an unknown event, which triggered the error workflow (alert first, then the Convex record);
-- the paged overdue workflow run twice, where the second run sent nothing;
+- the paged, per-loan overdue workflow run twice, where the first run delivered 2 reminders to the mailbox and the second sent nothing;
 - the Caddy edge, where only `POST /webhook/lendloop/loan-events` passed and the editor and API returned 404.
 
 ---
@@ -432,7 +438,8 @@ tests/                     Vitest + convex-test
 ## Known limitations
 
 - **"Today" is the UTC date.** Close to midnight a user in UTC−8 sees tomorrow's date as the earliest start. A per-user timezone would fix it.
-- **The notification channel is a mock.** It's designed to be swapped, see [above](#swapping-the-mock-channel). Exactly-once *messages* need a provider that honors the idempotency key (see [Reliability decisions](#reliability-decisions)).
+- **The notification channel is a mock mailbox.** It's exactly-once by construction. A real provider needs to honor the idempotency key for the same guarantee (see [Swapping the mock channel](#swapping-the-mock-channel)).
+- **Scale limits are explicit.** A tool accepts at most 25 open requests, so removing a listing or approving a request always fits in one transaction. History lists show the latest 50 closed loans, and open loans are always shown in full.
 - **Listing pages cap at 100–200 rows.** That's plenty for a neighborhood. Pagination would be next.
 - **n8n reads the HMAC secrets through `$env`.** This requires `N8N_BLOCK_ENV_ACCESS_IN_NODE=false`, which lets anyone who can edit workflows on that n8n instance read its environment. That's fine for a single-owner instance. See [PRODUCTION.md](./PRODUCTION.md) for the hardened setup.
 - **Ownership is fixed.** There's no in-app chat or pickup coordination, and no transferring a listing to someone else.

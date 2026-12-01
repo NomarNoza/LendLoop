@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import { LIMITS, firstName, occupiedRange, resolveToday, toIsoDate } from "./lib/domain";
+import { LIMITS, occupiedRange, publicNameOf, serverToday, toIsoDate } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { assertOwner, getActiveTool, publicQuery, userMutation, userQuery } from "./lib/functions";
 import { vCategory, vCondition } from "./lib/validators";
@@ -9,7 +9,7 @@ import { enqueueLoanEvent } from "./notifications";
 
 const CATALOG_LIMIT = 200;
 
-/** Client's UTC date, so subscriptions re-run at midnight. See resolveToday. */
+/** Client's UTC date: a refresh signal only, so subscriptions re-run at midnight. See serverToday. */
 const vToday = v.optional(v.string());
 
 // ---------------------------------------------------------------------------
@@ -31,12 +31,12 @@ function cleanToolInput(input: { name: string; description: string }) {
   return { name, description };
 }
 
-async function activeTools(ctx: QueryCtx) {
-  return ctx.db
-    .query("tools")
-    .withIndex("by_removed", (q) => q.eq("removedAt", undefined))
-    .order("desc")
-    .take(CATALOG_LIMIT);
+/** Active listings, newest first. The category filter runs in the index, before the limit. */
+async function activeTools(ctx: QueryCtx, category?: Doc<"tools">["category"]) {
+  const q = category
+    ? ctx.db.query("tools").withIndex("by_removed_category", (i) => i.eq("removedAt", undefined).eq("category", category))
+    : ctx.db.query("tools").withIndex("by_removed", (i) => i.eq("removedAt", undefined));
+  return q.order("desc").take(CATALOG_LIMIT);
 }
 
 export async function approvedLoansFor(ctx: QueryCtx, toolId: Id<"tools">) {
@@ -104,7 +104,7 @@ export async function removeTool(
 export const publicCatalog = publicQuery({
   args: { today: vToday },
   handler: async (ctx, args) => {
-    const today = resolveToday(args.today, Date.now());
+    const today = serverToday(args.today, Date.now());
     const tools = await activeTools(ctx);
     const result: { name: string; category: Doc<"tools">["category"] }[] = [];
     for (const tool of tools) {
@@ -122,8 +122,8 @@ export const publicCatalog = publicQuery({
 export const list = userQuery({
   args: { category: v.optional(vCategory), today: vToday },
   handler: async (ctx, args) => {
-    const today = resolveToday(args.today, Date.now());
-    const tools = (await activeTools(ctx)).filter((t) => !args.category || t.category === args.category);
+    const today = serverToday(args.today, Date.now());
+    const tools = await activeTools(ctx, args.category);
 
     return Promise.all(
       tools.map(async (tool) => {
@@ -143,7 +143,7 @@ export const list = userQuery({
           condition: tool.condition,
           description: tool.description,
           // Other neighbors see a first name and the trust badge, never an email.
-          owner: { firstName: firstName(owner?.name ?? ""), trustedLender: owner?.trustedLender ?? false },
+          owner: { firstName: publicNameOf(owner), trustedLender: owner?.trustedLender ?? false },
           isMine: tool.ownerId === ctx.viewer._id,
           availability,
           hasPendingRequest: myPending !== null,
@@ -156,7 +156,7 @@ export const list = userQuery({
 export const myListings = userQuery({
   args: { today: vToday },
   handler: async (ctx, args) => {
-    const today = resolveToday(args.today, Date.now());
+    const today = serverToday(args.today, Date.now());
     const tools = await ctx.db
       .query("tools")
       .withIndex("by_owner", (q) => q.eq("ownerId", ctx.viewer._id))

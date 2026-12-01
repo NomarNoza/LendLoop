@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { convexTest } from "convex-test";
+import { vi } from "vitest";
 import { api } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { toIsoDate } from "../convex/lib/domain";
@@ -20,11 +21,21 @@ export async function signIn(t: T, name: string, role: "user" | "admin" = "user"
     tokenIdentifier: `https://clerk.test|${slug}`,
     subject: slug,
     name,
+    givenName: name.split(" ")[0],
     email: `${slug}@example.com`,
   });
   const userId = (await as.mutation(api.users.store, {})) as Id<"users">;
   if (role === "admin") await t.run((ctx) => ctx.db.patch(userId, { role: "admin" }));
   return { as, userId };
+}
+
+/**
+ * Fake timers pinned to a fixed UTC midday, so tests that advance the clock
+ * (leases, backoff) never cross midnight and flake.
+ */
+export const NOON = new Date("2026-06-15T12:00:00Z");
+export function pinClock() {
+  vi.useFakeTimers({ now: NOON });
 }
 
 export function day(offset: number) {

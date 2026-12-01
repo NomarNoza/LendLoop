@@ -1,6 +1,5 @@
 "use client";
 
-import { useQuery } from "convex/react";
 import { Inbox } from "lucide-react";
 import Link from "next/link";
 import { ConfirmButton } from "@/components/confirm-button";
@@ -10,11 +9,12 @@ import { buttonVariants } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useStableQuery } from "@/hooks/use-stable-query";
 import { useUtcToday } from "@/hooks/use-utc-today";
 
 export function MyRequestsView() {
   const today = useUtcToday();
-  const loans = useQuery(api.loans.myRequests, today ? { today } : "skip");
+  const loans = useStableQuery(api.loans.myRequests, today ? { today } : "skip");
   const cancel = useConvexAction(api.loans.cancel);
 
   return (

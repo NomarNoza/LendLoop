@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { daysBetween, isOverdue, resolveToday } from "./lib/domain";
+import { daysBetween, isOverdue, serverToday } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { adminMutation, adminQuery, getActiveTool } from "./lib/functions";
 import { vLoanStatus } from "./lib/validators";
@@ -12,14 +12,20 @@ const LIMIT = 200;
 export const allLoans = adminQuery({
   args: { status: v.optional(vLoanStatus), overdueOnly: v.optional(v.boolean()), today: v.optional(v.string()) },
   handler: async (ctx, { status, overdueOnly, today: clientToday }) => {
-    const today = resolveToday(clientToday, Date.now());
-    const loans = status
+    const today = serverToday(clientToday, Date.now());
+    // Filters run in the index, before the limit, so a match is never cut off by newer rows.
+    const loans = overdueOnly
       ? await ctx.db
           .query("loans")
-          .withIndex("by_status_end", (q) => q.eq("status", status))
-          .order("desc")
+          .withIndex("by_status_end", (q) => q.eq("status", "approved").lt("endDate", today))
           .take(LIMIT)
-      : await ctx.db.query("loans").order("desc").take(LIMIT);
+      : status
+        ? await ctx.db
+            .query("loans")
+            .withIndex("by_status_end", (q) => q.eq("status", status))
+            .order("desc")
+            .take(LIMIT)
+        : await ctx.db.query("loans").order("desc").take(LIMIT);
 
     const rows = await Promise.all(
       loans.map(async (loan) => {
@@ -46,7 +52,7 @@ export const allLoans = adminQuery({
         };
       }),
     );
-    return overdueOnly ? rows.filter((r) => r.overdue) : rows;
+    return status && overdueOnly ? rows.filter((r) => r.status === status) : rows;
   },
 });
 
@@ -62,8 +68,8 @@ export const listUsers = adminQuery({
           .collect();
         return {
           _id: u._id,
+          // No email: moderating and Trusted Lender decisions don't need it.
           name: u.name,
-          email: u.email ?? null,
           role: u.role,
           trustedLender: u.trustedLender,
           activeListings: tools.filter((t) => t.removedAt === undefined).length,

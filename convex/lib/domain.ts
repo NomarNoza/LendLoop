@@ -141,15 +141,15 @@ export function occupiedRange(
 }
 
 /**
- * Which "today" a read should use. Queries take the client's UTC date as an
- * argument so subscriptions re-run when the day changes (Convex doesn't re-run
- * a query just because Date.now() moved). The value only affects what is shown,
- * and it is clamped to within a day of the server's clock.
+ * The "today" every read uses: always the server's UTC date. Queries also
+ * accept the client's UTC date as an argument, but only as a refresh signal:
+ * when it changes at midnight the subscription re-runs (Convex re-runs a query
+ * when its arguments or data change, not when the clock moves). The value
+ * itself is ignored, so a device with a wrong clock can't change what anyone
+ * sees or which actions are offered.
  */
-export function resolveToday(clientToday: string | undefined, nowMs: number): string {
-  const server = toIsoDate(nowMs);
-  if (!clientToday || !isIsoDate(clientToday)) return server;
-  return Math.abs(daysBetween(server, clientToday)) <= 1 ? clientToday : server;
+export function serverToday(_refreshSignal: string | undefined, nowMs: number): string {
+  return toIsoDate(nowMs);
 }
 
 export function isOverdue(
@@ -157,6 +157,25 @@ export function isOverdue(
   today: string,
 ): boolean {
   return loan.status === "approved" && loan.endDate < today;
+}
+
+/**
+ * The only name other neighbors ever see. Uses the stored public (given) name;
+ * for older rows without one, the first word of the full name, unless it is
+ * really the email's local part (an email-derived legacy name), in which case
+ * "Neighbor".
+ */
+export function publicNameOf(
+  user: { name: string; publicName?: string; email?: string } | null | undefined,
+): string {
+  if (!user) return "Neighbor";
+  // Current rows: the verified given name, stored at sign-in. Trust it.
+  if (user.publicName !== undefined) return firstName(user.publicName);
+  // Legacy rows (before publicName existed): mask names that were derived from the email.
+  const candidate = firstName(user.name);
+  const local = user.email?.split("@")[0]?.toLowerCase();
+  if (local && (candidate.toLowerCase() === local || user.name.trim().toLowerCase() === local)) return "Neighbor";
+  return candidate;
 }
 
 /**
