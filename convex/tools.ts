@@ -1,0 +1,220 @@
+import { v } from "convex/values";
+import type { Doc, Id } from "./_generated/dataModel";
+import type { MutationCtx, QueryCtx } from "./_generated/server";
+import { LIMITS, firstName, toIsoDate } from "./lib/domain";
+import { appError } from "./lib/errors";
+import { assertOwner, getActiveTool, publicQuery, userMutation, userQuery } from "./lib/functions";
+import { vCategory, vCondition } from "./lib/validators";
+import { enqueueLoanEvent } from "./notifications";
+
+const PUBLIC_CATALOG_LIMIT = 200;
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+function cleanToolInput(input: { name: string; description: string }) {
+  const name = input.name.trim().replace(/\s+/g, " ");
+  const description = input.description.trim();
+  if (name.length < LIMITS.toolNameMin || name.length > LIMITS.toolNameMax) {
+    throw appError("INVALID_INPUT", `Name must be ${LIMITS.toolNameMin}-${LIMITS.toolNameMax} characters.`);
+  }
+  if (description.length > LIMITS.descriptionMax) {
+    throw appError("INVALID_INPUT", `Description must be at most ${LIMITS.descriptionMax} characters.`);
+  }
+  return { name, description };
+}
+
+async function activeTools(ctx: QueryCtx) {
+  return ctx.db
+    .query("tools")
+    .withIndex("by_removed", (q) => q.eq("removedAt", undefined))
+    .order("desc")
+    .take(PUBLIC_CATALOG_LIMIT);
+}
+
+/**
+ * A tool is "on loan" once an approved loan has started and until it is
+ * marked returned (an overdue loan still keeps it out). Approved loans that
+ * start later are upcoming bookings.
+ */
+export async function toolAvailability(ctx: QueryCtx, toolId: Id<"tools">, today: string) {
+  const approved = await ctx.db
+    .query("loans")
+    .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", "approved"))
+    .collect();
+  const current = approved.find((l) => l.startDate <= today);
+  const upcoming = approved
+    .filter((l) => l.startDate > today)
+    .sort((a, b) => a.startDate.localeCompare(b.startDate))
+    .map((l) => ({ startDate: l.startDate, endDate: l.endDate }));
+  return {
+    status: current ? ("on_loan" as const) : ("available" as const),
+    dueBack: current?.endDate ?? null,
+    upcoming,
+  };
+}
+
+/**
+ * Soft-deletes a tool and cancels its pending requests (each borrower is
+ * notified). Approved loans are left alone: the tool still has to come back.
+ */
+export async function removeTool(
+  ctx: MutationCtx,
+  tool: Doc<"tools">,
+  removedBy: Id<"users">,
+  reason: "removed_by_owner" | "removed_by_admin",
+) {
+  await ctx.db.patch(tool._id, { removedAt: Date.now(), removedBy });
+  const pending = await ctx.db
+    .query("loans")
+    .withIndex("by_tool_status", (q) => q.eq("toolId", tool._id).eq("status", "pending"))
+    .collect();
+  for (const loan of pending) {
+    await ctx.db.patch(loan._id, { status: "cancelled", cancelledAt: Date.now(), systemReason: reason });
+    const updated = (await ctx.db.get(loan._id))!;
+    await enqueueLoanEvent(ctx, updated, "loan.cancelled", "borrower", reason);
+  }
+  return { cancelledRequests: pending.length };
+}
+
+// ---------------------------------------------------------------------------
+// Public
+// ---------------------------------------------------------------------------
+
+/**
+ * Landing-page catalog for signed-out visitors: tools available today, name
+ * and category only. No ids, owners, descriptions or dates leave the server.
+ */
+export const publicCatalog = publicQuery({
+  args: {},
+  handler: async (ctx) => {
+    const today = toIsoDate(Date.now());
+    const tools = await activeTools(ctx);
+    const result: { name: string; category: Doc<"tools">["category"] }[] = [];
+    for (const tool of tools) {
+      const { status } = await toolAvailability(ctx, tool._id, today);
+      if (status === "available") result.push({ name: tool.name, category: tool.category });
+    }
+    return result;
+  },
+});
+
+// ---------------------------------------------------------------------------
+// Signed-in users
+// ---------------------------------------------------------------------------
+
+export const list = userQuery({
+  args: { category: v.optional(vCategory) },
+  handler: async (ctx, { category }) => {
+    const today = toIsoDate(Date.now());
+    const tools = (await activeTools(ctx)).filter((t) => !category || t.category === category);
+
+    return Promise.all(
+      tools.map(async (tool) => {
+        const [owner, availability, myPending] = await Promise.all([
+          ctx.db.get(tool.ownerId),
+          toolAvailability(ctx, tool._id, today),
+          ctx.db
+            .query("loans")
+            .withIndex("by_tool_status", (q) => q.eq("toolId", tool._id).eq("status", "pending"))
+            .filter((q) => q.eq(q.field("borrowerId"), ctx.viewer._id))
+            .first(),
+        ]);
+        return {
+          _id: tool._id,
+          name: tool.name,
+          category: tool.category,
+          condition: tool.condition,
+          description: tool.description,
+          // Other neighbors see a first name and the trust badge, never an email.
+          owner: { firstName: firstName(owner?.name ?? ""), trustedLender: owner?.trustedLender ?? false },
+          isMine: tool.ownerId === ctx.viewer._id,
+          availability,
+          hasPendingRequest: myPending !== null,
+        };
+      }),
+    );
+  },
+});
+
+export const myListings = userQuery({
+  args: {},
+  handler: async (ctx) => {
+    const today = toIsoDate(Date.now());
+    const tools = await ctx.db
+      .query("tools")
+      .withIndex("by_owner", (q) => q.eq("ownerId", ctx.viewer._id))
+      .order("desc")
+      .collect();
+    return Promise.all(
+      tools
+        .filter((t) => t.removedAt === undefined)
+        .map(async (tool) => {
+          const [availability, pending] = await Promise.all([
+            toolAvailability(ctx, tool._id, today),
+            ctx.db
+              .query("loans")
+              .withIndex("by_tool_status", (q) => q.eq("toolId", tool._id).eq("status", "pending"))
+              .collect(),
+          ]);
+          return {
+            _id: tool._id,
+            name: tool.name,
+            category: tool.category,
+            condition: tool.condition,
+            description: tool.description,
+            availability,
+            pendingRequests: pending.length,
+          };
+        }),
+    );
+  },
+});
+
+const toolFields = {
+  name: v.string(),
+  category: vCategory,
+  condition: vCondition,
+  description: v.string(),
+};
+
+export const create = userMutation({
+  args: toolFields,
+  handler: async (ctx, args) => {
+    const { name, description } = cleanToolInput(args);
+    return ctx.db.insert("tools", {
+      ownerId: ctx.viewer._id,
+      name,
+      description,
+      category: args.category,
+      condition: args.condition,
+    });
+  },
+});
+
+export const update = userMutation({
+  args: { toolId: v.id("tools"), ...toolFields },
+  handler: async (ctx, { toolId, ...args }) => {
+    const tool = await getActiveTool(ctx, toolId);
+    assertOwner(ctx.viewer, tool.ownerId, "edit this tool");
+    const { name, description } = cleanToolInput(args);
+    await ctx.db.patch(toolId, { name, description, category: args.category, condition: args.condition });
+  },
+});
+
+export const remove = userMutation({
+  args: { toolId: v.id("tools") },
+  handler: async (ctx, { toolId }) => {
+    const tool = await getActiveTool(ctx, toolId);
+    assertOwner(ctx.viewer, tool.ownerId, "delete this tool");
+    const { status, upcoming } = await toolAvailability(ctx, toolId, toIsoDate(Date.now()));
+    if (status === "on_loan") {
+      throw appError("CONFLICT", "This tool is out on loan. Mark it returned before deleting it.");
+    }
+    if (upcoming.length > 0) {
+      throw appError("CONFLICT", "This tool has an approved booking coming up, so it can't be deleted yet.");
+    }
+    return removeTool(ctx, tool, ctx.viewer._id, "removed_by_owner");
+  },
+});

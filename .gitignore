@@ -39,3 +39,15 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# allow the template, never real env files
+!.env.example
+!.env.n8n.example
+
+# local working notes (not part of the deliverable)
+PLAN.md
+ENUNCIADO.md
+
+# convex local/anonymous deployment state
+.convex/
+.clerk/

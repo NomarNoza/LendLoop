@@ -1,0 +1,99 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+import {
+  vAutomationKind,
+  vAutomationStatus,
+  vCategory,
+  vCondition,
+  vLoanEventType,
+  vLoanStatus,
+  vOutboxStatus,
+  vRole,
+} from "./lib/validators";
+
+export default defineSchema({
+  /**
+   * One row per Clerk user, created on first sign-in (users.store).
+   * `role` lives here, server-side: the client never asserts its own role.
+   */
+  users: defineTable({
+    tokenIdentifier: v.string(),
+    name: v.string(),
+    email: v.optional(v.string()),
+    role: vRole,
+    trustedLender: v.boolean(),
+  })
+    .index("by_token", ["tokenIdentifier"])
+    .index("by_email", ["email"]),
+
+  /** Soft-deleted via `removedAt` so loan history keeps its references. */
+  tools: defineTable({
+    ownerId: v.id("users"),
+    name: v.string(),
+    category: vCategory,
+    condition: vCondition,
+    description: v.string(),
+    removedAt: v.optional(v.number()),
+    removedBy: v.optional(v.id("users")),
+  })
+    .index("by_owner", ["ownerId"])
+    .index("by_removed", ["removedAt"]),
+
+  /** A borrow request and, once approved, the loan itself. */
+  loans: defineTable({
+    toolId: v.id("tools"),
+    lenderId: v.id("users"),
+    borrowerId: v.id("users"),
+    startDate: v.string(), // YYYY-MM-DD (UTC calendar date)
+    endDate: v.string(), // YYYY-MM-DD, inclusive
+    status: vLoanStatus,
+    decidedAt: v.optional(v.number()),
+    returnedAt: v.optional(v.number()),
+    cancelledAt: v.optional(v.number()),
+    /** Machine-readable reason when the system (not a person) changed status. */
+    systemReason: v.optional(v.string()),
+  })
+    .index("by_tool_status", ["toolId", "status"])
+    .index("by_borrower", ["borrowerId"])
+    .index("by_lender", ["lenderId"])
+    .index("by_status_end", ["status", "endDate"]),
+
+  /**
+   * Transactional outbox for Convex -> n8n webhooks. A row is written in the
+   * same transaction as the loan change, then delivered (and retried) by an
+   * internal action. `body` is the exact JSON that gets signed and sent.
+   */
+  outbox: defineTable({
+    eventId: v.string(),
+    loanId: v.id("loans"),
+    type: vLoanEventType,
+    body: v.string(),
+    status: vOutboxStatus,
+    attempts: v.number(),
+    lastError: v.optional(v.string()),
+    nextAttemptAt: v.optional(v.number()),
+    sentAt: v.optional(v.number()),
+  })
+    .index("by_event", ["eventId"])
+    .index("by_status", ["status"])
+    .index("by_loan", ["loanId"]),
+
+  /**
+   * What n8n reported back: notifications delivered, reminders sent, and
+   * workflow errors. `idempotencyKey` is unique (enforced in code), so a
+   * retried write-back updates the existing row instead of adding another.
+   */
+  automationEvents: defineTable({
+    idempotencyKey: v.string(),
+    kind: vAutomationKind,
+    status: vAutomationStatus,
+    loanId: v.optional(v.id("loans")),
+    at: v.number(),
+    channel: v.optional(v.string()),
+    detail: v.optional(v.string()),
+    attempts: v.number(),
+  })
+    .index("by_key", ["idempotencyKey"])
+    .index("by_loan", ["loanId"])
+    .index("by_kind_status", ["kind", "status"]),
+});

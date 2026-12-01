@@ -1,0 +1,394 @@
+{
+  "id": "lendloopOverdue1",
+  "name": "LendLoop - Overdue reminders",
+  "description": null,
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 9 * * *"
+            }
+          ]
+        }
+      },
+      "id": "0d2f0eb9-6430-4d39-9824-56e08854248a",
+      "name": "Every day at 09:00 UTC",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "2ee02b7d-ab4d-4c9b-bb49-a057529d4893",
+      "name": "Run now (testing)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Signs a request to Convex: HMAC-SHA256 over `${timestamp}.${METHOD}.${path}.${body}`.\n// Secrets come from the n8n container environment, never from this workflow.\nconst crypto = require('crypto');\nconst base = ($env.LENDLOOP_CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst secret = $env.LENDLOOP_CONVEX_INBOUND_SECRET;\nif (!base || !secret) {\n  throw new Error('LENDLOOP_CONVEX_SITE_URL and LENDLOOP_CONVEX_INBOUND_SECRET must be set in the n8n environment');\n}\nfunction signedRequest(method, path, payload) {\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = Math.floor(Date.now() / 1000).toString();\n  const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${method}.${path}.${body}`).digest('hex');\n  return {\n    method,\n    url: base + path,\n    body,\n    headers: {\n      'content-type': 'application/json',\n      'x-lendloop-timestamp': timestamp,\n      'x-lendloop-signature': `sha256=${signature}`,\n    },\n  };\n}\n\nreturn [{ json: { request: signedRequest('GET', '/n8n/overdue-loans') } }];\n"
+      },
+      "id": "8042ab80-99d4-4621-922b-77104cac5bab",
+      "name": "Sign fetch",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "={{ $json.request.method }}",
+        "url": "={{ $json.request.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.request.headers) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "9718736a-4df6-45bf-8113-db93d661cd4a",
+      "name": "Fetch overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// One item per overdue loan. Convex already skips loans reminded today.\nconst { loans = [], asOf } = $input.first().json;\nreturn loans.map((loan) => ({ json: { ...loan, asOf } }));"
+      },
+      "id": "a7eaa939-20b8-4a09-a100-700f5e5a793e",
+      "name": "One item per loan",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Signs a request to Convex: HMAC-SHA256 over `${timestamp}.${METHOD}.${path}.${body}`.\n// Secrets come from the n8n container environment, never from this workflow.\nconst crypto = require('crypto');\nconst base = ($env.LENDLOOP_CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst secret = $env.LENDLOOP_CONVEX_INBOUND_SECRET;\nif (!base || !secret) {\n  throw new Error('LENDLOOP_CONVEX_SITE_URL and LENDLOOP_CONVEX_INBOUND_SECRET must be set in the n8n environment');\n}\nfunction signedRequest(method, path, payload) {\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = Math.floor(Date.now() / 1000).toString();\n  const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${method}.${path}.${body}`).digest('hex');\n  return {\n    method,\n    url: base + path,\n    body,\n    headers: {\n      'content-type': 'application/json',\n      'x-lendloop-timestamp': timestamp,\n      'x-lendloop-signature': `sha256=${signature}`,\n    },\n  };\n}\n\n// Claim before sending: a re-run (or a parallel run) skips reminders already sent or in flight.\nreturn { json: { request: signedRequest('POST', '/n8n/reminders/claim', { reminderKey: $json.reminderKey }) } };\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "8a09244e-5507-4255-8fba-99a33c89218d",
+      "name": "Sign claim",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "={{ $json.request.method }}",
+        "url": "={{ $json.request.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.request.headers) }}",
+        "options": {
+          "timeout": 10000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.request.body }}"
+      },
+      "id": "8460a78e-3b8a-4d64-ac2b-fb853ee4d693",
+      "name": "Claim reminder in Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1100,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "a88972e4-b108-4fd7-9290-1238059d973a",
+              "leftValue": "={{ $json.claimed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "125c59d6-caa2-43a1-99d8-190bddcc20fc",
+      "name": "Claimed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1320,
+        300
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "d53e1aec-a56d-4da1-a42a-0080cc700795",
+      "name": "Skip (already sent or in flight)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1540,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const loan = $('One item per loan').item.json;\nconst fmt = (d) => new Date(`${d}T00:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });\nconst days = loan.daysOverdue === 1 ? '1 day' : `${loan.daysOverdue} days`;\nreturn {\n  json: {\n    reminderKey: loan.reminderKey,\n    to: loan.borrower.email,\n    subject: `Reminder: please return the ${loan.toolName}`,\n    text: `Hi ${loan.borrower.firstName}, the ${loan.toolName} was due back on ${fmt(loan.dueDate)} (${days} ago). Please return it or message the owner. Thanks for keeping the loop going!`,\n  },\n};",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "ac732776-0065-4b16-9311-2b275a0de3b4",
+      "name": "Compose reminder",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// MOCK CHANNEL. Swap this node for Email (SMTP), Slack or Discord; keep \"On Error: Continue (using error output)\".\n// The notification is written to the n8n log (CODE_ENABLE_STDOUT) and to this execution's data.\nconst out = [];\nfor (const item of $input.all()) {\n  const { to, subject, text } = item.json;\n  if (!to) throw new Error('Recipient has no email address');\n  console.log(`[LendLoop mock notification] to=${to} subject=\"${subject}\" text=\"${text}\"`);\n  out.push({ json: { ...item.json, channel: 'mock', sentAt: new Date().toISOString() } });\n}\nreturn out;"
+      },
+      "id": "25dc9d74-47a6-45ff-92c7-6d100b264085",
+      "name": "Send reminder (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        200
+      ],
+      "onError": "continueErrorOutput"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Signs a request to Convex: HMAC-SHA256 over `${timestamp}.${METHOD}.${path}.${body}`.\n// Secrets come from the n8n container environment, never from this workflow.\nconst crypto = require('crypto');\nconst base = ($env.LENDLOOP_CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst secret = $env.LENDLOOP_CONVEX_INBOUND_SECRET;\nif (!base || !secret) {\n  throw new Error('LENDLOOP_CONVEX_SITE_URL and LENDLOOP_CONVEX_INBOUND_SECRET must be set in the n8n environment');\n}\nfunction signedRequest(method, path, payload) {\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = Math.floor(Date.now() / 1000).toString();\n  const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${method}.${path}.${body}`).digest('hex');\n  return {\n    method,\n    url: base + path,\n    body,\n    headers: {\n      'content-type': 'application/json',\n      'x-lendloop-timestamp': timestamp,\n      'x-lendloop-signature': `sha256=${signature}`,\n    },\n  };\n}\n\nconst reminderKey = $('Compose reminder').item.json.reminderKey;\nconst error = $json.error;\nconst payload = error\n  ? { reminderKey, status: 'failed', channel: 'mock', error: String(error.message || error).slice(0, 300) }\n  : { reminderKey, status: 'sent', channel: $json.channel || 'mock' };\nreturn { json: { request: signedRequest('POST', '/n8n/reminders/result', payload) } };\n",
+        "mode": "runOnceForEachItem"
+      },
+      "id": "eec74118-9168-4024-b37a-b4c77966e47e",
+      "name": "Sign result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "={{ $json.request.method }}",
+        "url": "={{ $json.request.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.request.headers) }}",
+        "options": {
+          "timeout": 10000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.request.body }}"
+      },
+      "id": "7c8e3a05-ea2d-4e2b-8b2d-8360b65c539a",
+      "name": "Report result to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2200,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    }
+  ],
+  "connections": {
+    "Every day at 09:00 UTC": {
+      "main": [
+        [
+          {
+            "node": "Sign fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run now (testing)": {
+      "main": [
+        [
+          {
+            "node": "Sign fetch",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign fetch": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans": {
+      "main": [
+        [
+          {
+            "node": "One item per loan",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per loan": {
+      "main": [
+        [
+          {
+            "node": "Sign claim",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign claim": {
+      "main": [
+        [
+          {
+            "node": "Claim reminder in Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim reminder in Convex": {
+      "main": [
+        [
+          {
+            "node": "Claimed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claimed?": {
+      "main": [
+        [
+          {
+            "node": "Compose reminder",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip (already sent or in flight)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose reminder": {
+      "main": [
+        [
+          {
+            "node": "Send reminder (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send reminder (mock)": {
+      "main": [
+        [
+          {
+            "node": "Sign result",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign result": {
+      "main": [
+        [
+          {
+            "node": "Report result to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "lendloopErrors01"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "nodeGroups": [],
+  "pinData": {},
+  "tags": []
+}

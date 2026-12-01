@@ -1,0 +1,119 @@
+{
+  "id": "lendloopErrors01",
+  "name": "LendLoop - Error handler",
+  "description": null,
+  "active": false,
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "d47ff68d-a68c-4fa0-be61-42a88025ca92",
+      "name": "When a LendLoop workflow fails",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Signs a request to Convex: HMAC-SHA256 over `${timestamp}.${METHOD}.${path}.${body}`.\n// Secrets come from the n8n container environment, never from this workflow.\nconst crypto = require('crypto');\nconst base = ($env.LENDLOOP_CONVEX_SITE_URL || '').replace(/\\/$/, '');\nconst secret = $env.LENDLOOP_CONVEX_INBOUND_SECRET;\nif (!base || !secret) {\n  throw new Error('LENDLOOP_CONVEX_SITE_URL and LENDLOOP_CONVEX_INBOUND_SECRET must be set in the n8n environment');\n}\nfunction signedRequest(method, path, payload) {\n  const body = payload === undefined ? '' : JSON.stringify(payload);\n  const timestamp = Math.floor(Date.now() / 1000).toString();\n  const signature = crypto.createHmac('sha256', secret).update(`${timestamp}.${method}.${path}.${body}`).digest('hex');\n  return {\n    method,\n    url: base + path,\n    body,\n    headers: {\n      'content-type': 'application/json',\n      'x-lendloop-timestamp': timestamp,\n      'x-lendloop-signature': `sha256=${signature}`,\n    },\n  };\n}\n\n// Report the failed run to Convex so admins see it in the app. Idempotent per execution id.\nconst { execution = {}, workflow = {} } = $input.first().json;\nconst payload = {\n  executionId: String(execution.id || `unknown-${Date.now()}`),\n  workflow: String(workflow.name || 'unknown workflow'),\n  node: execution.lastNodeExecuted ? String(execution.lastNodeExecuted) : undefined,\n  message: String((execution.error && execution.error.message) || 'unknown error').slice(0, 300),\n};\nreturn [{ json: { payload, request: signedRequest('POST', '/n8n/workflow-errors', payload) } }];\n"
+      },
+      "id": "53ad1e09-9407-446d-b6df-9a25b66364de",
+      "name": "Sign error report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "={{ $json.request.method }}",
+        "url": "={{ $json.request.url }}",
+        "sendHeaders": true,
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($json.request.headers) }}",
+        "options": {
+          "timeout": 10000
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.request.body }}"
+      },
+      "id": "597ff9d2-2f84-4736-b4c3-9e344d417107",
+      "name": "Report to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// MOCK ALERT. Swap for Slack/Email to page whoever runs the integration.\nconst { payload } = $('Sign error report').first().json;\nconsole.log(`[LendLoop automation error] ${payload.workflow} > ${payload.node || '?'}: ${payload.message} (execution ${payload.executionId})`);\nreturn [{ json: { alerted: true, ...payload } }];"
+      },
+      "id": "61a452b7-945a-43c4-8206-8f9185d5d79f",
+      "name": "Alert (mock)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "When a LendLoop workflow fails": {
+      "main": [
+        [
+          {
+            "node": "Sign error report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign error report": {
+      "main": [
+        [
+          {
+            "node": "Report to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Report to Convex": {
+      "main": [
+        [
+          {
+            "node": "Alert (mock)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": true
+  },
+  "nodeGroups": [],
+  "pinData": {},
+  "tags": []
+}
