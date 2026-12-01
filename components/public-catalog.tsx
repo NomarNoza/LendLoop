@@ -3,6 +3,7 @@
 import { useQuery } from "convex/react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/convex/_generated/api";
+import { useUtcToday } from "@/hooks/use-utc-today";
 import { categoryLabel } from "@/lib/format";
 
 const SHOWN = 7;
@@ -12,7 +13,8 @@ const SHOWN = 7;
  * The query itself returns nothing else, so there's nothing to hide here.
  */
 export function PublicCatalog() {
-  const tools = useQuery(api.tools.publicCatalog);
+  const today = useUtcToday();
+  const tools = useQuery(api.tools.publicCatalog, today ? { today } : "skip");
 
   return (
     <section aria-labelledby="available-heading" className="rounded-2xl border bg-card shadow-[0_1px_0_oklch(0.2_0.02_160/0.04),0_12px_32px_-16px_oklch(0.2_0.02_160/0.18)]">

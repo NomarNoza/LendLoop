@@ -11,10 +11,12 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useUtcToday } from "@/hooks/use-utc-today";
 import { categoryLabel, conditionLabel, formatRange } from "@/lib/format";
 
 export function MyListingsView() {
-  const tools = useQuery(api.tools.myListings);
+  const today = useUtcToday();
+  const tools = useQuery(api.tools.myListings, today ? { today } : "skip");
   const remove = useConvexAction(api.tools.remove);
 
   return (
@@ -33,7 +35,11 @@ export function MyListingsView() {
               <div className="min-w-0 space-y-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h2 className="font-medium">{tool.name}</h2>
-                  <AvailabilityBadge status={tool.availability.status} dueBack={tool.availability.dueBack} />
+                  <AvailabilityBadge
+                    status={tool.availability.status}
+                    dueBack={tool.availability.dueBack}
+                    overdue={tool.availability.overdue}
+                  />
                 </div>
                 <p className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
                   <Badge variant="secondary">{categoryLabel(tool.category)}</Badge>

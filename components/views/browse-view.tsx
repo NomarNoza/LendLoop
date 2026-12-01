@@ -13,6 +13,7 @@ import { Badge } from "@/components/ui/badge";
 import { api } from "@/convex/_generated/api";
 import { CATEGORIES, type Category } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useUtcToday } from "@/hooks/use-utc-today";
 import { useViewer } from "@/hooks/use-viewer";
 import { categoryLabel, conditionLabel, formatRange } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -21,7 +22,8 @@ type Tool = FunctionReturnType<typeof api.tools.list>[number];
 
 export function BrowseView() {
   const [category, setCategory] = useState<Category | undefined>(undefined);
-  const tools = useQuery(api.tools.list, { category });
+  const today = useUtcToday();
+  const tools = useQuery(api.tools.list, today ? { category, today } : "skip");
 
   return (
     <>
@@ -66,7 +68,7 @@ function FilterChip({ active, onClick, children }: { active: boolean; onClick: (
       aria-pressed={active}
       onClick={onClick}
       className={cn(
-        "rounded-full border px-3 py-1 text-sm transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring/50 pointer-coarse:py-2",
+        "rounded-full border px-3 py-1 text-sm transition-colors outline-none focus-visible:ring-3 focus-visible:ring-ring pointer-coarse:py-2",
         active ? "border-primary bg-primary text-primary-foreground" : "bg-card hover:bg-muted",
       )}
     >
@@ -83,13 +85,17 @@ function ToolCard({ tool }: { tool: Tool }) {
     <li className="flex flex-col rounded-xl border bg-card p-4">
       <div className="flex items-start justify-between gap-3">
         <h2 className="font-medium leading-snug">{tool.name}</h2>
-        <AvailabilityBadge status={tool.availability.status} dueBack={tool.availability.dueBack} />
+        <AvailabilityBadge
+                    status={tool.availability.status}
+                    dueBack={tool.availability.dueBack}
+                    overdue={tool.availability.overdue}
+                  />
       </div>
       <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-muted-foreground">
         <Badge variant="secondary">{categoryLabel(tool.category)}</Badge>
         <span>{conditionLabel(tool.condition)}</span>
       </div>
-      {tool.description && <p className="mt-3 line-clamp-3 text-sm text-muted-foreground">{tool.description}</p>}
+      {tool.description && <p className="mt-3 text-sm text-pretty text-muted-foreground">{tool.description}</p>}
       {tool.availability.upcoming.length > 0 && (
         <p className="mt-2 text-xs text-muted-foreground">
           Booked {tool.availability.upcoming.map((b) => formatRange(b.startDate, b.endDate)).join(", ")}
@@ -108,7 +114,7 @@ function ToolCard({ tool }: { tool: Tool }) {
           )}
         </div>
         <div className="flex shrink-0 gap-2">
-          {viewer.role === "admin" && !tool.isMine && (
+          {viewer.role === "admin" && (
             <ConfirmButton
               label={
                 <>
@@ -133,7 +139,8 @@ function ToolCard({ tool }: { tool: Tool }) {
                 toolId={tool._id}
                 toolName={tool.name}
                 ownerName={tool.owner.firstName}
-                upcoming={tool.availability.upcoming}
+                booked={tool.availability.booked}
+                description={tool.description}
               />
             ))}
         </div>

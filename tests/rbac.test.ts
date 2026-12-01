@@ -131,7 +131,21 @@ describe("admin", () => {
     // users.store takes no arguments, so a client cannot ask for a role.
     await bo.as.mutation(api.users.store, {});
     expect((await bo.as.query(api.users.me, {}))?.role).toBe("user");
-    await t.mutation(internal.users.setRole, { email: "bo.borrower@example.com", role: "admin" });
+    // Two-step CLI flow: look up by email, then grant by the immutable user id.
+    const [match] = await t.query(internal.users.findByEmail, { email: "Bo.Borrower@example.com" });
+    expect(match).toMatchObject({ userId: bo.userId, clerkSubject: "bo.borrower" });
+    await t.mutation(internal.users.setRole, { userId: match.userId, role: "admin" });
     expect((await bo.as.query(api.users.me, {}))?.role).toBe("admin");
+  });
+
+  test("an email address never becomes the public display name", async () => {
+    const { t, cy, toolId } = await world();
+    const anon = t.withIdentity({ tokenIdentifier: "https://clerk.test|anon", subject: "anon", email: "ana.garcia+private@example.com" });
+    await anon.mutation(api.users.store, {});
+    const me = await anon.query(api.users.me, {});
+    expect(me).toMatchObject({ name: "Neighbor", firstName: "Neighbor" });
+    // And other users only ever see first names, never handles.
+    await anon.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(2) });
+    expect(JSON.stringify(await cy.as.query(api.tools.list, {}))).not.toContain("ana.garcia");
   });
 });

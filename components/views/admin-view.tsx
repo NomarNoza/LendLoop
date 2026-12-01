@@ -14,6 +14,7 @@ import { api } from "@/convex/_generated/api";
 import { LIMITS, LOAN_STATUSES, type LoanStatus } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useViewer } from "@/hooks/use-viewer";
+import { useUtcToday } from "@/hooks/use-utc-today";
 import { formatRange, timeAgo } from "@/lib/format";
 
 
@@ -50,7 +51,8 @@ function AutomationHealth() {
   if (health === undefined) return <ListSkeleton rows={1} />;
   const problems = health.failedDeliveries.length + health.workflowErrors.length + health.failedReminders.length;
   // Deliveries that already failed at least once and are waiting for their next backoff attempt.
-  const retrying = health.pendingDeliveries.filter((d) => d.attempts > 0);
+  // The server returns only pending deliveries that already failed once or are past due.
+  const retrying = health.pendingDeliveries;
 
   return (
     <section>
@@ -61,7 +63,8 @@ function AutomationHealth() {
             <li key={d._id} className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm">
               <RefreshCw className="mt-0.5 size-4 shrink-0 text-amber-700" aria-hidden />
               <span className="min-w-0">
-                <strong>{d.type}</strong> is retrying: attempt {d.attempts} of {LIMITS.maxDeliveryAttempts} failed
+                <strong>{d.type}</strong>{" "}
+                {d.attempts === 0 ? "is waiting to be re-queued" : `is retrying: attempt ${d.attempts} of ${LIMITS.maxDeliveryAttempts} failed`}
                 {d.nextAttemptAt ? `, next try ${timeAgo(d.nextAttemptAt)}` : ""}.
                 {d.lastError && (
                   <span className="block truncate text-muted-foreground" title={d.lastError}>
@@ -117,7 +120,8 @@ function AutomationHealth() {
 function AllLoans() {
   const [status, setStatus] = useState<LoanStatus | "">("");
   const [overdueOnly, setOverdueOnly] = useState(false);
-  const loans = useQuery(api.admin.allLoans, { status: status || undefined, overdueOnly });
+  const today = useUtcToday();
+  const loans = useQuery(api.admin.allLoans, today ? { status: status || undefined, overdueOnly, today } : "skip");
 
   return (
     <section>

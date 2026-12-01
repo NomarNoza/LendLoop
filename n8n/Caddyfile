@@ -1,0 +1,18 @@
+# Public edge for the optional cloudflared tunnel (Convex cloud -> local n8n).
+# Exposes exactly one route: the signed loan-events webhook. The n8n editor,
+# REST API and every other webhook stay private.
+:8080 {
+	@loanEvents {
+		method POST
+		path /webhook/lendloop/loan-events
+	}
+	handle @loanEvents {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy n8n:5678
+	}
+	handle {
+		respond "Not found" 404
+	}
+}

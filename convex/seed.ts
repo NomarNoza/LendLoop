@@ -4,6 +4,8 @@
  *   npx convex run seed:demo
  *   npx convex run seed:demo '{"borrowerEmail":"you@example.com"}'
  *
+ * Safe to run more than once.
+ *
  * With `borrowerEmail` (a user who has signed in once), that user also gets an
  * overdue loan and a pending request on one of their own listings, so every
  * view and both n8n workflows have something to show.
@@ -92,9 +94,11 @@ export const demo = internalMutation({
         .withIndex("by_email", (q) => q.eq("email", borrowerEmail.toLowerCase()))
         .unique();
       if (!me) throw new Error(`No user with email ${borrowerEmail}. Sign in to the app once first.`);
-      const tent = await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", ids.maya)).collect();
-      const tentId = tent.find((t) => t.name === "4-person tent")?._id;
-      if (tentId) {
+      // Idempotent: re-running the seed for the same user adds nothing new.
+      const mayaTools = await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", ids.maya)).collect();
+      const tentId = mayaTools.find((t) => t.name === "4-person tent")?._id;
+      const myLoans = await ctx.db.query("loans").withIndex("by_borrower", (q) => q.eq("borrowerId", me._id)).collect();
+      if (tentId && !myLoans.some((l) => l.toolId === tentId)) {
         await ctx.db.insert("loans", {
           toolId: tentId,
           lenderId: ids.maya,
@@ -105,21 +109,24 @@ export const demo = internalMutation({
           decidedAt: Date.now(),
         });
       }
-      const myToolId = await ctx.db.insert("tools", {
-        ownerId: me._id,
-        name: "Circular saw",
-        category: "power_tools",
-        condition: "good",
-        description: "Blade guard works, safety glasses included.",
-      });
-      await ctx.db.insert("loans", {
-        toolId: myToolId,
-        lenderId: me._id,
-        borrowerId: ids.luis,
-        startDate: day(1),
-        endDate: day(3),
-        status: "pending",
-      });
+      const myTools = await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", me._id)).collect();
+      if (!myTools.some((t) => t.name === "Circular saw" && t.removedAt === undefined)) {
+        const myToolId = await ctx.db.insert("tools", {
+          ownerId: me._id,
+          name: "Circular saw",
+          category: "power_tools",
+          condition: "good",
+          description: "Blade guard works, safety glasses included.",
+        });
+        await ctx.db.insert("loans", {
+          toolId: myToolId,
+          lenderId: me._id,
+          borrowerId: ids.luis,
+          startDate: day(1),
+          endDate: day(3),
+          status: "pending",
+        });
+      }
       personal = { overdueLoanFor: me.name, pendingRequestOn: "Circular saw" };
     }
 

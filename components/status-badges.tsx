@@ -1,7 +1,7 @@
 import { BadgeCheck } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import type { LoanStatus } from "@/convex/lib/domain";
-import { formatDate, todayIso } from "@/lib/format";
+import { formatDate } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 const LOAN_STYLES: Record<LoanStatus, { label: string; className: string }> = {
@@ -18,11 +18,19 @@ export function LoanStatusBadge({ status, overdue }: { status: LoanStatus; overd
   return <Badge className={s.className}>{s.label}</Badge>;
 }
 
-export function AvailabilityBadge({ status, dueBack }: { status: "available" | "on_loan"; dueBack: string | null }) {
+export function AvailabilityBadge({
+  status,
+  dueBack,
+  overdue,
+}: {
+  status: "available" | "on_loan";
+  dueBack: string | null;
+  overdue: boolean;
+}) {
   return status === "available" ? (
     <Badge className="bg-emerald-100 text-emerald-900">Available</Badge>
   ) : (
-    dueBack && dueBack < todayIso() ? (
+    overdue && dueBack ? (
       <Badge className="bg-red-100 text-red-900">On loan · overdue since {formatDate(dueBack)}</Badge>
     ) : (
       <Badge className="bg-amber-100 text-amber-900">On loan{dueBack ? ` · due ${formatDate(dueBack)}` : ""}</Badge>

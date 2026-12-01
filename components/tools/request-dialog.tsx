@@ -15,38 +15,55 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
-import { LIMITS, daysBetween, toIsoDate } from "@/convex/lib/domain";
+import { LIMITS, addDays, daysBetween, rangesOverlap } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { formatRange, todayIso } from "@/lib/format";
 
-const addDays = (iso: string, n: number) => toIsoDate(Date.parse(`${iso}T00:00:00Z`) + n * 86_400_000);
+type Range = { startDate: string; endDate: string };
+const DEFAULT_DAYS = 3;
+
+/** First free window of up to DEFAULT_DAYS, starting today, that avoids every booked range. */
+function firstFreeRange(booked: Range[], today: string): Range {
+  let start = today;
+  for (let guard = 0; guard < LIMITS.maxLeadDays; guard++) {
+    const blocking = booked.find((b) => b.startDate <= start && start <= b.endDate);
+    if (!blocking) break;
+    start = addDays(blocking.endDate, 1);
+  }
+  let end = addDays(start, DEFAULT_DAYS - 1);
+  const next = booked.filter((b) => b.startDate > start).sort((a, b) => a.startDate.localeCompare(b.startDate))[0];
+  if (next && next.startDate <= end) end = addDays(next.startDate, -1);
+  return { startDate: start, endDate: end };
+}
 
 export function RequestDialog({
   toolId,
   toolName,
   ownerName,
-  upcoming,
+  description,
+  booked,
 }: {
   toolId: Id<"tools">;
   toolName: string;
   ownerName: string;
-  upcoming: { startDate: string; endDate: string }[];
+  description: string;
+  /** Every range the tool is blocked for from today on, including a loan that is still out. */
+  booked: Range[];
 }) {
   const [open, setOpen] = useState(false);
-  const [startDate, setStart] = useState("");
-  const [endDate, setEnd] = useState("");
+  const [range, setRange] = useState<Range>({ startDate: "", endDate: "" });
   const request = useConvexAction(api.loans.request);
   const today = todayIso();
 
+  const { startDate, endDate } = range;
   const days = startDate && endDate ? daysBetween(startDate, endDate) + 1 : 0;
   const tooLong = days > LIMITS.maxLoanDays;
+  const conflict = startDate && endDate ? booked.find((b) => rangesOverlap(b, range)) : undefined;
 
   function onOpenChange(next: boolean) {
-    if (next) {
-      const t = todayIso();
-      setStart(t);
-      setEnd(addDays(t, 2));
-    }
+    // Don't close (or reset) the form while a request is in flight.
+    if (!next && request.pending) return;
+    if (next) setRange(firstFreeRange(booked, todayIso()));
     setOpen(next);
   }
 
@@ -69,6 +86,8 @@ export function RequestDialog({
             </DialogDescription>
           </DialogHeader>
 
+          {description && <p className="rounded-lg bg-muted px-3 py-2 text-sm text-pretty">{description}</p>}
+
           <div className="grid grid-cols-2 gap-3">
             <div className="grid gap-1.5">
               <Label htmlFor="start">From</Label>
@@ -79,10 +98,14 @@ export function RequestDialog({
                 min={today}
                 max={addDays(today, LIMITS.maxLeadDays)}
                 value={startDate}
-                onChange={(e) => {
-                  setStart(e.target.value);
-                  if (e.target.value > endDate) setEnd(e.target.value);
-                }}
+                aria-invalid={conflict ? true : undefined}
+                aria-describedby="range-status"
+                onChange={(e) =>
+                  setRange((r) => ({
+                    startDate: e.target.value,
+                    endDate: e.target.value > r.endDate ? e.target.value : r.endDate,
+                  }))
+                }
               />
             </div>
             <div className="grid gap-1.5">
@@ -93,38 +116,44 @@ export function RequestDialog({
                 required
                 min={startDate || today}
                 value={endDate}
-                aria-invalid={tooLong || undefined}
-                onChange={(e) => setEnd(e.target.value)}
+                aria-invalid={tooLong || conflict ? true : undefined}
+                aria-describedby="range-status"
+                onChange={(e) => setRange((r) => ({ ...r, endDate: e.target.value }))}
               />
             </div>
           </div>
 
-          {tooLong ? (
-            <p className="text-sm text-destructive">
-              That&apos;s {days} days. The limit is {LIMITS.maxLoanDays}.
-            </p>
-          ) : (
-            days > 0 && (
-              <p className="text-sm text-muted-foreground">{days === 1 ? "1 day" : `${days} days`}</p>
-            )
-          )}
+          <p id="range-status" role="status" className={tooLong || conflict ? "text-sm text-destructive" : "text-sm text-muted-foreground"}>
+            {tooLong
+              ? `That's ${days} days. The limit is ${LIMITS.maxLoanDays}.`
+              : conflict
+                ? `Those dates overlap a booking (${formatRange(conflict.startDate, conflict.endDate)}).`
+                : days > 0
+                  ? days === 1
+                    ? "1 day"
+                    : `${days} days`
+                  : ""}
+          </p>
 
-          {upcoming.length > 0 && (
-            <div className="rounded-lg bg-muted px-3 py-2 text-sm">
+          {booked.length > 0 && (
+            <div className="rounded-lg border px-3 py-2 text-sm">
               <p className="font-medium">Already booked</p>
               <ul className="mt-1 text-muted-foreground">
-                {upcoming.map((b) => (
-                  <li key={b.startDate}>{formatRange(b.startDate, b.endDate)}</li>
+                {booked.map((b) => (
+                  <li key={`${b.startDate}|${b.endDate}`}>
+                    {formatRange(b.startDate, b.endDate)}
+                    {b.startDate <= today ? " (out now)" : ""}
+                  </li>
                 ))}
               </ul>
             </div>
           )}
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            <Button type="button" variant="outline" disabled={request.pending} onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
-            <Button type="submit" disabled={request.pending || tooLong}>
+            <Button type="submit" disabled={request.pending || tooLong || Boolean(conflict)}>
               {request.pending ? "Sending…" : "Send request"}
             </Button>
           </DialogFooter>

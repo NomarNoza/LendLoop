@@ -29,6 +29,7 @@ const STATUS_BY_CODE: Record<AppErrorData["code"], number> = {
 };
 
 type Body = Record<string, unknown>;
+class BadRequest extends Error {}
 
 function str(body: Body, field: string, required = true): string | undefined {
   const value = body[field];
@@ -46,10 +47,37 @@ function oneOf<T extends string>(body: Body, field: string, allowed: readonly T[
   return value;
 }
 
-class BadRequest extends Error {}
+/**
+ * Reads the body as bytes and stops at the cap, whether or not the client
+ * sent a Content-Length. Returns null when the body is too large.
+ */
+async function readBodyCapped(request: Request, maxBytes: number): Promise<string | null> {
+  if (Number(request.headers.get("content-length") ?? 0) > maxBytes) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > maxBytes) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
 
 /** Wraps a handler with size limit, signature check, JSON parsing and error mapping. */
-function signed(handler: (ctx: ActionCtx, body: Body) => Promise<unknown>) {
+function signed(handler: (ctx: ActionCtx, body: Body, url: URL) => Promise<unknown>) {
   return httpAction(async (ctx, request) => {
     const secret = process.env.CONVEX_INBOUND_SECRET;
     if (!secret) {
@@ -57,22 +85,20 @@ function signed(handler: (ctx: ActionCtx, body: Body) => Promise<unknown>) {
       return json(503, { error: "integration not configured" });
     }
 
-    const declaredLength = Number(request.headers.get("content-length") ?? 0);
-    if (declaredLength > MAX_BODY_BYTES) return json(413, { error: "payload too large" });
-    const raw = await request.text();
-    if (raw.length > MAX_BODY_BYTES) return json(413, { error: "payload too large" });
+    const raw = await readBodyCapped(request, MAX_BODY_BYTES);
+    if (raw === null) return json(413, { error: "payload too large" });
 
-    const { pathname } = new URL(request.url);
+    const url = new URL(request.url);
     const verdict = await verifySignature({
       secret,
       timestamp: request.headers.get(TIMESTAMP_HEADER),
       signature: request.headers.get(SIGNATURE_HEADER),
-      stringToSign: (ts) => inboundStringToSign(ts, request.method, pathname, raw),
+      stringToSign: (ts) => inboundStringToSign(ts, request.method, url.pathname + url.search, raw),
       nowMs: Date.now(),
     });
     if (!verdict.ok) {
       // The reason is logged for operators but not returned to the caller.
-      console.warn(`[http] rejected ${request.method} ${pathname}: ${verdict.reason}`);
+      console.warn(`[http] rejected ${request.method} ${url.pathname}: ${verdict.reason}`);
       return json(401, { error: "invalid signature" });
     }
 
@@ -88,28 +114,35 @@ function signed(handler: (ctx: ActionCtx, body: Body) => Promise<unknown>) {
     }
 
     try {
-      return json(200, await handler(ctx, body));
+      return json(200, await handler(ctx, body, url));
     } catch (e) {
       if (e instanceof BadRequest) return json(400, { error: e.message });
       if (e instanceof ConvexError) {
         const data = e.data as AppErrorData;
         return json(STATUS_BY_CODE[data.code] ?? 400, { error: data.message });
       }
-      console.error(`[http] ${request.method} ${pathname} failed`, e);
+      console.error(`[http] ${request.method} ${url.pathname} failed`, e);
       return json(500, { error: "internal error" });
     }
   });
 }
 
+const RESULT = ["sent", "failed"] as const;
 const http = httpRouter();
 
+/** One page of overdue loans. Follow `cursor` until `isDone` (the n8n workflow does). */
 http.route({
   path: "/n8n/overdue-loans",
   method: "GET",
-  handler: signed(async (ctx) => {
+  handler: signed(async (ctx, _body, url) => {
     const asOf = toIsoDate(Date.now());
-    const loans = await ctx.runQuery(internal.automation.overdueLoans, { asOf });
-    return { asOf, count: loans.length, loans };
+    const cursor = url.searchParams.get("cursor");
+    if (cursor !== null && cursor.length > 2000) throw new BadRequest('"cursor" is too long');
+    const page = await ctx.runQuery(internal.automation.overdueLoans, {
+      asOf,
+      paginationOpts: { cursor: cursor || null, numItems: 100 },
+    });
+    return { asOf, count: page.loans.length, ...page };
   }),
 });
 
@@ -117,7 +150,10 @@ http.route({
   path: "/n8n/reminders/claim",
   method: "POST",
   handler: signed(async (ctx, body) =>
-    ctx.runMutation(internal.automation.claimReminder, { reminderKey: str(body, "reminderKey")! }),
+    ctx.runMutation(internal.automation.claimReminder, {
+      reminderKey: str(body, "reminderKey")!,
+      runId: str(body, "runId")!,
+    }),
   ),
 });
 
@@ -127,7 +163,8 @@ http.route({
   handler: signed(async (ctx, body) =>
     ctx.runMutation(internal.automation.recordReminderResult, {
       reminderKey: str(body, "reminderKey")!,
-      status: oneOf(body, "status", ["sent", "failed"] as const),
+      claimToken: str(body, "claimToken")!,
+      status: oneOf(body, "status", RESULT),
       channel: str(body, "channel", false),
       error: str(body, "error", false),
     }),
@@ -138,7 +175,10 @@ http.route({
   path: "/n8n/notifications/claim",
   method: "POST",
   handler: signed(async (ctx, body) =>
-    ctx.runMutation(internal.automation.claimNotification, { eventId: str(body, "eventId")! }),
+    ctx.runMutation(internal.automation.claimNotification, {
+      eventId: str(body, "eventId")!,
+      runId: str(body, "runId")!,
+    }),
   ),
 });
 
@@ -148,7 +188,8 @@ http.route({
   handler: signed(async (ctx, body) =>
     ctx.runMutation(internal.automation.recordNotificationResult, {
       eventId: str(body, "eventId")!,
-      status: oneOf(body, "status", ["sent", "failed"] as const),
+      claimToken: str(body, "claimToken")!,
+      status: oneOf(body, "status", RESULT),
       channel: str(body, "channel", false),
       error: str(body, "error", false),
     }),

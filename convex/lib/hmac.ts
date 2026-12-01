@@ -8,9 +8,9 @@
  *
  * String-to-sign:
  *   Convex -> n8n (single webhook):     `${timestamp}.${rawBody}`
- *   n8n -> Convex (several endpoints):  `${timestamp}.${METHOD}.${path}.${rawBody}`
- *   Binding method and path stops a signed request for one endpoint from being
- *   replayed against another. The timestamp window limits replays in time, and
+ *   n8n -> Convex (several endpoints):  `${timestamp}.${METHOD}.${pathAndQuery}.${rawBody}`
+ *   Binding method, path and query string stops a signed request for one
+ *   endpoint (or one page) from being replayed against another. The timestamp window limits replays in time, and
  *   idempotency keys make a replay inside the window harmless.
  */
 
@@ -46,8 +46,9 @@ export async function hmacSha256Hex(secret: string, message: string): Promise<st
   return toHex(await crypto.subtle.sign("HMAC", key, encoder.encode(message)));
 }
 
-export function inboundStringToSign(timestamp: string, method: string, path: string, body: string) {
-  return `${timestamp}.${method.toUpperCase()}.${path}.${body}`;
+/** `pathAndQuery` is the request path plus its query string, e.g. "/n8n/overdue-loans?cursor=abc". */
+export function inboundStringToSign(timestamp: string, method: string, pathAndQuery: string, body: string) {
+  return `${timestamp}.${method.toUpperCase()}.${pathAndQuery}.${body}`;
 }
 
 export function outboundStringToSign(timestamp: string, body: string) {

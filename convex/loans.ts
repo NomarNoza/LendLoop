@@ -7,16 +7,20 @@ import {
   firstName,
   isIsoDate,
   isOverdue,
+  occupiedRange,
   rangesOverlap,
+  resolveToday,
   toIsoDate,
   type LoanStatus,
 } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { assertLoanParticipantOrAdmin, getActiveTool, userMutation, userQuery } from "./lib/functions";
 import { enqueueLoanEvent } from "./notifications";
+import { approvedLoansFor } from "./tools";
 
 const LIST_LIMIT = 100;
 const ACTIVITY_LIMIT = 10;
+const vToday = v.optional(v.string());
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -36,11 +40,16 @@ function validateRange(startDate: string, endDate: string, today: string) {
   }
 }
 
-async function approvedLoansFor(ctx: QueryCtx, toolId: Id<"tools">) {
-  return ctx.db
-    .query("loans")
-    .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", "approved"))
-    .collect();
+/** True if `range` collides with any approved loan, counting unreturned overdue loans as still out. */
+async function collidesWithApproved(
+  ctx: QueryCtx,
+  toolId: Id<"tools">,
+  range: { startDate: string; endDate: string },
+  today: string,
+  ignore?: Id<"loans">,
+) {
+  const approved = await approvedLoansFor(ctx, toolId);
+  return approved.some((l) => l._id !== ignore && rangesOverlap(occupiedRange(l, today), range));
 }
 
 async function getLoan(ctx: QueryCtx, loanId: Id<"loans">) {
@@ -83,6 +92,7 @@ async function toLoanView(ctx: QueryCtx, loan: Doc<"loans">, perspective: "borro
     ctx.db.get(perspective === "borrower" ? loan.lenderId : loan.borrowerId),
     loanActivity(ctx, loan._id),
   ]);
+  const overdue = isOverdue(loan, today);
   return {
     _id: loan._id,
     _creationTime: loan._creationTime,
@@ -94,8 +104,9 @@ async function toLoanView(ctx: QueryCtx, loan: Doc<"loans">, perspective: "borro
     startDate: loan.startDate,
     endDate: loan.endDate,
     status: loan.status,
-    overdue: isOverdue(loan, today),
-    daysOverdue: isOverdue(loan, today) ? daysBetween(loan.endDate, today) : 0,
+    started: loan.startDate <= today,
+    overdue,
+    daysOverdue: overdue ? daysBetween(loan.endDate, today) : 0,
     systemReason: loan.systemReason ?? null,
     activity,
   };
@@ -121,10 +132,11 @@ export const request = userMutation({
     if (pending.some((l) => l.borrowerId === ctx.viewer._id)) {
       throw appError("CONFLICT", "You already have a pending request for this tool.");
     }
-
-    const approved = await approvedLoansFor(ctx, toolId);
-    if (approved.some((l) => rangesOverlap(l, { startDate, endDate }))) {
-      throw appError("CONFLICT", "The tool is already booked for some of those dates.");
+    if (pending.length >= LIMITS.maxPendingPerTool) {
+      throw appError("CONFLICT", "This tool has too many open requests right now. Try again later.");
+    }
+    if (await collidesWithApproved(ctx, toolId, { startDate, endDate }, today)) {
+      throw appError("CONFLICT", "The tool is already booked or still out for some of those dates.");
     }
 
     const loanId = await ctx.db.insert("loans", {
@@ -140,12 +152,22 @@ export const request = userMutation({
   },
 });
 
+/** Borrower withdraws: a pending request, or an approved loan that hasn't started yet. */
 export const cancel = userMutation({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
     const loan = await getLoan(ctx, loanId);
     if (loan.borrowerId !== ctx.viewer._id) throw appError("FORBIDDEN", "Only the borrower can cancel this request.");
-    assertStatus(loan, "pending", "cancel");
+    const today = toIsoDate(Date.now());
+    const cancellable = loan.status === "pending" || (loan.status === "approved" && loan.startDate > today);
+    if (!cancellable) {
+      throw appError(
+        "CONFLICT",
+        loan.status === "approved"
+          ? "This loan has already started. The owner marks it returned when you bring it back."
+          : `Can't cancel: this request is already ${loan.status}.`,
+      );
+    }
     const updated = await setStatus(ctx, loan, { status: "cancelled", cancelledAt: Date.now() });
     await enqueueLoanEvent(ctx, updated, "loan.cancelled", "lender");
   },
@@ -169,16 +191,15 @@ export const approve = userMutation({
 
     const today = toIsoDate(Date.now());
     if (loan.endDate < today) throw appError("CONFLICT", "These dates have already passed. Decline the request instead.");
-
-    const approved = await approvedLoansFor(ctx, loan.toolId);
-    if (approved.some((l) => rangesOverlap(l, loan))) {
-      throw appError("CONFLICT", "You already approved another loan for overlapping dates.");
+    if (await collidesWithApproved(ctx, loan.toolId, loan, today, loan._id)) {
+      throw appError("CONFLICT", "Those dates overlap another approved loan, or the tool isn't back yet.");
     }
 
     const updated = await setStatus(ctx, loan, { status: "approved", decidedAt: Date.now() });
     await enqueueLoanEvent(ctx, updated, "loan.approved", "borrower");
 
     // Other pending requests for the same dates can no longer be granted.
+    // Bounded by LIMITS.maxPendingPerTool, enforced when requests are made.
     const competing = await ctx.db
       .query("loans")
       .withIndex("by_tool_status", (q) => q.eq("toolId", loan.toolId).eq("status", "pending"))
@@ -202,12 +223,16 @@ export const decline = userMutation({
   },
 });
 
+/** Only once the loan has started: a future booking can't be "returned" (and so freed) early. */
 export const markReturned = userMutation({
   args: { loanId: v.id("loans") },
   handler: async (ctx, { loanId }) => {
     const loan = await getLoan(ctx, loanId);
     assertLender(ctx.viewer, loan, "mark this loan as returned");
     assertStatus(loan, "approved", "mark as returned");
+    if (loan.startDate > toIsoDate(Date.now())) {
+      throw appError("CONFLICT", "This loan hasn't started yet, so there's nothing to return.");
+    }
     const updated = await setStatus(ctx, loan, { status: "returned", returnedAt: Date.now() });
     await enqueueLoanEvent(ctx, updated, "loan.returned", "borrower");
   },
@@ -218,9 +243,9 @@ export const markReturned = userMutation({
 // ---------------------------------------------------------------------------
 
 export const myRequests = userQuery({
-  args: {},
-  handler: async (ctx) => {
-    const today = toIsoDate(Date.now());
+  args: { today: vToday },
+  handler: async (ctx, args) => {
+    const today = resolveToday(args.today, Date.now());
     const loans = await ctx.db
       .query("loans")
       .withIndex("by_borrower", (q) => q.eq("borrowerId", ctx.viewer._id))
@@ -231,9 +256,9 @@ export const myRequests = userQuery({
 });
 
 export const incoming = userQuery({
-  args: {},
-  handler: async (ctx) => {
-    const today = toIsoDate(Date.now());
+  args: { today: vToday },
+  handler: async (ctx, args) => {
+    const today = resolveToday(args.today, Date.now());
     const loans = await ctx.db
       .query("loans")
       .withIndex("by_lender", (q) => q.eq("lenderId", ctx.viewer._id))

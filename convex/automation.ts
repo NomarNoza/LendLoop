@@ -1,18 +1,33 @@
 /**
  * Write-backs from n8n. Internal only: reachable exclusively through the
- * signed HTTP routes in http.ts. Every write is idempotent on
- * `automationEvents.idempotencyKey`, so n8n retries never create duplicates.
+ * signed HTTP routes in http.ts.
+ *
+ * Both workflows use the same protocol per message (a reminder, or a loan
+ * notification):
+ *
+ *   claim(key, runId)          -> { claimed, claimToken } | { claimed: false, reason }
+ *   send                       (in n8n, with `key` as the channel's idempotency key)
+ *   result(key, claimToken, sent|failed)
+ *
+ * - `key` is unique per message (`reminder:<loanId>:<day>`, `notify:<eventId>`),
+ *   so retries and re-runs never create a second record.
+ * - A claim is a 15-minute lease. Repeating a claim with the same `runId` (an
+ *   n8n HTTP retry after a lost response) gets the same lease back instead of
+ *   being told to skip.
+ * - A "failed" result only counts if it carries the current claim's token, so
+ *   a late report from an expired run can't cancel a newer run's lease.
+ *   A "sent" result always counts: the message went out, never resend it.
  */
+import { paginationOptsValidator } from "convex/server";
 import { v } from "convex/values";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
-import { daysBetween, firstName, isOverdue } from "./lib/domain";
+import { daysBetween, firstName, isOverdue, toIsoDate, type AutomationKind, type LoanEventType, type LoanStatus } from "./lib/domain";
 import { appError } from "./lib/errors";
 
-/** A claimed-but-unreported reminder can be re-claimed after this long. */
-export const REMINDER_LEASE_MS = 15 * 60_000;
+export const LEASE_MS = 15 * 60_000;
 const DETAIL_MAX = 500;
-const OVERDUE_LIMIT = 500;
+const OVERDUE_PAGE = 100;
 
 export function reminderKey(loanId: Id<"loans">, asOf: string) {
   return `reminder:${loanId}:${asOf}`;
@@ -25,25 +40,83 @@ async function findByKey(ctx: MutationCtx, idempotencyKey: string) {
     .unique();
 }
 
+type ClaimResult =
+  | { claimed: true; claimToken: string; reason: null }
+  | { claimed: false; reason: "already_sent" | "in_progress" | "not_overdue" | "stale_date" | "superseded" };
+
+async function claim(
+  ctx: MutationCtx,
+  key: string,
+  runId: string,
+  fresh: { kind: AutomationKind; loanId: Id<"loans"> },
+): Promise<ClaimResult> {
+  const now = Date.now();
+  const existing = await findByKey(ctx, key);
+  if (existing?.status === "sent") return { claimed: false, reason: "already_sent" };
+  if (existing?.status === "claimed") {
+    if (existing.claimedBy === runId && existing.claimToken) {
+      return { claimed: true, claimToken: existing.claimToken, reason: null };
+    }
+    if (now - existing.at < LEASE_MS) return { claimed: false, reason: "in_progress" };
+  }
+
+  const attempts = (existing?.attempts ?? 0) + 1;
+  const claimToken = `${runId}#${attempts}`;
+  const lease = { status: "claimed" as const, at: now, attempts, claimedBy: runId, claimToken };
+  if (existing) await ctx.db.patch(existing._id, lease);
+  else await ctx.db.insert("automationEvents", { idempotencyKey: key, ...fresh, ...lease });
+  return { claimed: true, claimToken, reason: null };
+}
+
+async function recordResult(
+  ctx: MutationCtx,
+  key: string,
+  kind: AutomationKind,
+  r: { status: "sent" | "failed"; claimToken: string; channel?: string; error?: string },
+) {
+  const existing = await findByKey(ctx, key);
+  if (!existing || existing.kind !== kind) throw appError("NOT_FOUND", "Unknown key. Claim it first.");
+  if (existing.status === "sent") return { duplicate: true, ignored: null };
+  if (r.status === "failed" && existing.claimToken !== r.claimToken) {
+    return { duplicate: false, ignored: "stale_claim" as const };
+  }
+  await ctx.db.patch(existing._id, {
+    status: r.status,
+    at: Date.now(),
+    channel: r.channel?.slice(0, 40),
+    detail: r.error?.slice(0, DETAIL_MAX),
+  });
+  return { duplicate: false, ignored: null };
+}
+
+const vResult = {
+  status: v.union(v.literal("sent"), v.literal("failed")),
+  claimToken: v.string(),
+  channel: v.optional(v.string()),
+  error: v.optional(v.string()),
+};
+
 // ---------------------------------------------------------------------------
 // Workflow 2: overdue reminders
 // ---------------------------------------------------------------------------
 
 /**
- * Overdue loans as of `asOf`, minus the ones already reminded that day.
- * Only the fields a reminder needs: the borrower's first name and email,
- * the tool name and the due date. No lender data, no ids beyond the loan.
+ * One page of overdue loans as of `asOf`, minus the ones already reminded that
+ * day. Paginated by cursor over the index, so a page that is entirely
+ * "already reminded" still advances, and no loan can be starved by the others.
+ * Only the fields a reminder needs: borrower first name and email, tool name,
+ * due date. No lender data.
  */
 export const overdueLoans = internalQuery({
-  args: { asOf: v.string() },
-  handler: async (ctx, { asOf }) => {
-    const loans = await ctx.db
+  args: { asOf: v.string(), paginationOpts: paginationOptsValidator },
+  handler: async (ctx, { asOf, paginationOpts }) => {
+    const page = await ctx.db
       .query("loans")
       .withIndex("by_status_end", (q) => q.eq("status", "approved").lt("endDate", asOf))
-      .take(OVERDUE_LIMIT);
+      .paginate({ ...paginationOpts, numItems: Math.min(paginationOpts.numItems, OVERDUE_PAGE) });
 
-    const result = [];
-    for (const loan of loans) {
+    const loans = [];
+    for (const loan of page.page) {
       const key = reminderKey(loan._id, asOf);
       const existing = await ctx.db
         .query("automationEvents")
@@ -52,7 +125,7 @@ export const overdueLoans = internalQuery({
       if (existing?.status === "sent") continue;
 
       const [tool, borrower] = await Promise.all([ctx.db.get(loan.toolId), ctx.db.get(loan.borrowerId)]);
-      result.push({
+      loans.push({
         loanId: loan._id,
         reminderKey: key,
         toolName: tool?.name ?? "the tool",
@@ -61,152 +134,69 @@ export const overdueLoans = internalQuery({
         borrower: { firstName: firstName(borrower?.name ?? ""), email: borrower?.email ?? null },
       });
     }
-    return result;
+    return { loans, cursor: page.continueCursor, isDone: page.isDone };
   },
 });
 
-/**
- * Claim a reminder before sending it. Returns `claimed: false` when it was
- * already sent, is being sent by another run (lease not expired), or the loan
- * is no longer overdue. A failed or stale claim can be claimed again.
- */
 export const claimReminder = internalMutation({
-  args: { reminderKey: v.string() },
-  handler: async (ctx, { reminderKey: key }) => {
+  args: { reminderKey: v.string(), runId: v.string() },
+  handler: async (ctx, { reminderKey: key, runId }) => {
     const match = /^reminder:([^:]+):(\d{4}-\d{2}-\d{2})$/.exec(key);
     const loanId = match ? ctx.db.normalizeId("loans", match[1]) : null;
     if (!match || !loanId) throw appError("INVALID_INPUT", "Malformed reminderKey.");
+
+    // The day comes from the server, never from the key: a run that crosses
+    // midnight (or a forged future key) can't claim a reminder for another day.
+    if (match[2] !== toIsoDate(Date.now())) return { claimed: false, reason: "stale_date" as const };
 
     const loan = await ctx.db.get(loanId);
     if (!loan) throw appError("NOT_FOUND", "Loan not found.");
     if (!isOverdue(loan, match[2])) return { claimed: false, reason: "not_overdue" as const };
 
-    const now = Date.now();
-    const existing = await findByKey(ctx, key);
-    if (existing?.status === "sent") return { claimed: false, reason: "already_sent" as const };
-    if (existing?.status === "claimed" && now - existing.at < REMINDER_LEASE_MS) {
-      return { claimed: false, reason: "in_progress" as const };
-    }
-
-    if (existing) {
-      await ctx.db.patch(existing._id, { status: "claimed", at: now, attempts: existing.attempts + 1 });
-    } else {
-      await ctx.db.insert("automationEvents", {
-        idempotencyKey: key,
-        kind: "overdue_reminder",
-        status: "claimed",
-        loanId,
-        at: now,
-        attempts: 1,
-      });
-    }
-    return { claimed: true, reason: null };
+    return claim(ctx, key, runId, { kind: "overdue_reminder", loanId });
   },
 });
 
 export const recordReminderResult = internalMutation({
-  args: {
-    reminderKey: v.string(),
-    status: v.union(v.literal("sent"), v.literal("failed")),
-    channel: v.optional(v.string()),
-    error: v.optional(v.string()),
-  },
-  handler: async (ctx, { reminderKey: key, status, channel, error }) => {
-    const existing = await findByKey(ctx, key);
-    if (!existing || existing.kind !== "overdue_reminder") {
-      throw appError("NOT_FOUND", "Unknown reminderKey. Claim it first.");
-    }
-    // A retried "sent" write-back, or a late "failed" after a success: keep the success.
-    if (existing.status === "sent") return { duplicate: true };
-    await ctx.db.patch(existing._id, {
-      status,
-      at: Date.now(),
-      channel: channel?.slice(0, 40),
-      detail: error?.slice(0, DETAIL_MAX),
-    });
-    return { duplicate: false };
-  },
+  args: { reminderKey: v.string(), ...vResult },
+  handler: async (ctx, { reminderKey: key, ...result }) => recordResult(ctx, key, "overdue_reminder", result),
 });
 
 // ---------------------------------------------------------------------------
 // Workflow 1: request notifications
 // ---------------------------------------------------------------------------
 
-/**
- * Same claim-then-send pattern as reminders, keyed by the outbox eventId. It
- * makes n8n's dedupe durable: a webhook retried by the outbox (or replayed
- * inside the signature window) is acknowledged without notifying twice.
- */
+/** The loan status each event announces. If the loan moved on, the message is obsolete. */
+const ANNOUNCES: Record<LoanEventType, LoanStatus> = {
+  "loan.requested": "pending",
+  "loan.approved": "approved",
+  "loan.declined": "declined",
+  "loan.cancelled": "cancelled",
+  "loan.returned": "returned",
+};
+
 export const claimNotification = internalMutation({
-  args: { eventId: v.string() },
-  handler: async (ctx, { eventId }) => {
-    const outbox = await ctx.db
+  args: { eventId: v.string(), runId: v.string() },
+  handler: async (ctx, { eventId, runId }) => {
+    const outbox: Doc<"outbox"> | null = await ctx.db
       .query("outbox")
       .withIndex("by_event", (q) => q.eq("eventId", eventId))
       .unique();
     if (!outbox) throw appError("NOT_FOUND", "Unknown eventId.");
 
-    const key = `notify:${eventId}`;
-    const now = Date.now();
-    const existing = await findByKey(ctx, key);
-    if (existing?.status === "sent") return { claimed: false, reason: "already_sent" as const };
-    if (existing?.status === "claimed" && now - existing.at < REMINDER_LEASE_MS) {
-      return { claimed: false, reason: "in_progress" as const };
+    // A retried "loan.requested" must not reach the lender after the borrower
+    // already cancelled: messages that no longer match the loan are dropped.
+    const loan = await ctx.db.get(outbox.loanId);
+    if (!loan || loan.status !== ANNOUNCES[outbox.type]) {
+      return { claimed: false, reason: "superseded" as const };
     }
-    if (existing) {
-      await ctx.db.patch(existing._id, { status: "claimed", at: now, attempts: existing.attempts + 1 });
-    } else {
-      await ctx.db.insert("automationEvents", {
-        idempotencyKey: key,
-        kind: "request_notification",
-        status: "claimed",
-        loanId: outbox.loanId,
-        at: now,
-        attempts: 1,
-      });
-    }
-    return { claimed: true, reason: null };
+    return claim(ctx, `notify:${eventId}`, runId, { kind: "request_notification", loanId: outbox.loanId });
   },
 });
 
 export const recordNotificationResult = internalMutation({
-  args: {
-    eventId: v.string(),
-    status: v.union(v.literal("sent"), v.literal("failed")),
-    channel: v.optional(v.string()),
-    error: v.optional(v.string()),
-  },
-  handler: async (ctx, { eventId, status, channel, error }) => {
-    const outbox = await ctx.db
-      .query("outbox")
-      .withIndex("by_event", (q) => q.eq("eventId", eventId))
-      .unique();
-    if (!outbox) throw appError("NOT_FOUND", "Unknown eventId.");
-
-    const key = `notify:${eventId}`;
-    const existing = await findByKey(ctx, key);
-    if (existing?.status === "sent") return { duplicate: true };
-
-    const fields = {
-      status,
-      at: Date.now(),
-      channel: channel?.slice(0, 40),
-      detail: error?.slice(0, DETAIL_MAX),
-    };
-    if (existing) {
-      // `attempts` counts claims (send attempts), so reporting a result doesn't bump it.
-      await ctx.db.patch(existing._id, fields);
-    } else {
-      await ctx.db.insert("automationEvents", {
-        ...fields,
-        idempotencyKey: key,
-        kind: "request_notification",
-        loanId: outbox.loanId,
-        attempts: 1,
-      });
-    }
-    return { duplicate: false };
-  },
+  args: { eventId: v.string(), ...vResult },
+  handler: async (ctx, { eventId, ...result }) => recordResult(ctx, `notify:${eventId}`, "request_notification", result),
 });
 
 // ---------------------------------------------------------------------------

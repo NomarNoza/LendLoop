@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { daysBetween, isOverdue, toIsoDate } from "./lib/domain";
+import { daysBetween, isOverdue, resolveToday } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { adminMutation, adminQuery, getActiveTool } from "./lib/functions";
 import { vLoanStatus } from "./lib/validators";
@@ -10,9 +10,9 @@ import { removeTool as removeToolAndCancelRequests } from "./tools";
 const LIMIT = 200;
 
 export const allLoans = adminQuery({
-  args: { status: v.optional(vLoanStatus), overdueOnly: v.optional(v.boolean()) },
-  handler: async (ctx, { status, overdueOnly }) => {
-    const today = toIsoDate(Date.now());
+  args: { status: v.optional(vLoanStatus), overdueOnly: v.optional(v.boolean()), today: v.optional(v.string()) },
+  handler: async (ctx, { status, overdueOnly, today: clientToday }) => {
+    const today = resolveToday(clientToday, Date.now());
     const loans = status
       ? await ctx.db
           .query("loans")
@@ -119,13 +119,17 @@ export const automationHealth = adminQuery({
         lastError: o.lastError ?? null,
         createdAt: o._creationTime,
       })),
-      pendingDeliveries: pendingDeliveries.map((o) => ({
-        _id: o._id,
-        type: o.type,
-        attempts: o.attempts,
-        lastError: o.lastError ?? null,
-        nextAttemptAt: o.nextAttemptAt ?? null,
-      })),
+      // Pending deliveries that already failed once, or whose attempt is overdue
+      // (e.g. the delivery action was interrupted; the sweeper cron re-queues those).
+      pendingDeliveries: pendingDeliveries
+        .filter((o) => o.attempts > 0 || (o.nextAttemptAt ?? 0) < Date.now() - 60_000)
+        .map((o) => ({
+          _id: o._id,
+          type: o.type,
+          attempts: o.attempts,
+          lastError: o.lastError ?? null,
+          nextAttemptAt: o.nextAttemptAt ?? null,
+        })),
       workflowErrors: workflowErrors.map((e) => ({ _id: e._id, at: e.at, detail: e.detail ?? null })),
       failedReminders: failedReminders.map((e) => ({ _id: e._id, at: e.at, loanId: e.loanId ?? null, detail: e.detail ?? null })),
     };

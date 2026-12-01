@@ -92,6 +92,9 @@ export default defineSchema({
     channel: v.optional(v.string()),
     detail: v.optional(v.string()),
     attempts: v.number(),
+    /** n8n execution that holds the current claim, and the token it must report back with. */
+    claimedBy: v.optional(v.string()),
+    claimToken: v.optional(v.string()),
   })
     .index("by_key", ["idempotencyKey"])
     .index("by_loan", ["loanId"])

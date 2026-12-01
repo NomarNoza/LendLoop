@@ -9,11 +9,13 @@ import { EmptyState, ListSkeleton, PageHeader } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useUtcToday } from "@/hooks/use-utc-today";
 
 type Loan = FunctionReturnType<typeof api.loans.incoming>[number];
 
 export function IncomingView() {
-  const loans = useQuery(api.loans.incoming);
+  const today = useUtcToday();
+  const loans = useQuery(api.loans.incoming, today ? { today } : "skip");
 
   if (loans === undefined) {
     return (
@@ -85,11 +87,13 @@ function IncomingLoan({ loan }: { loan: Loan }) {
           pending={busy}
           onConfirm={() => decline.execute({ loanId: loan._id }, "Request declined")}
         />
-        <Button size="sm" disabled={busy} onClick={() => approve.execute({ loanId: loan._id }, `Approved. ${loan.counterpart.firstName} has been notified.`)}>
+        <Button size="sm" disabled={busy} onClick={() => approve.execute({ loanId: loan._id }, `Approved. ${loan.counterpart.firstName} will get a notification.`)}>
           Approve
         </Button>
       </>
     );
+  } else if (loan.status === "approved" && !loan.started) {
+    actions = <span className="text-sm text-muted-foreground">Starts soon</span>;
   } else if (loan.status === "approved") {
     actions = (
       <ConfirmButton

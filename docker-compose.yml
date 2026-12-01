@@ -44,12 +44,22 @@ services:
   # Only needed with a Convex *cloud* deployment, which can't reach localhost.
   #   docker compose --profile tunnel up -d
   #   docker compose logs tunnel   # copy the https://*.trycloudflare.com URL
+  # The tunnel points at `webhook-edge`, not at n8n: only the loan-events
+  # webhook is reachable from the internet, never the n8n editor or API.
+  webhook-edge:
+    image: caddy:2.11.9-alpine
+    profiles: ["tunnel"]
+    volumes:
+      - ./n8n/Caddyfile:/etc/caddy/Caddyfile:ro
+    depends_on:
+      - n8n
+
   tunnel:
     image: cloudflare/cloudflared:2026.11.2
     profiles: ["tunnel"]
-    command: tunnel --no-autoupdate --url http://n8n:5678
+    command: tunnel --no-autoupdate --url http://webhook-edge:8080
     depends_on:
-      - n8n
+      - webhook-edge
 
 volumes:
   n8n_data:

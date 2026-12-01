@@ -82,6 +82,11 @@ export const LIMITS = {
   maxLeadDays: 90,
   /** Convex -> n8n webhook delivery attempts before an outbox row is marked failed. */
   maxDeliveryAttempts: 5,
+  /**
+   * Open requests a single tool can collect. Keeps every mutation that fans out
+   * notifications (remove listing, approve) far below Convex's per-transaction limits.
+   */
+  maxPendingPerTool: 25,
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -115,6 +120,38 @@ export function rangesOverlap(
   return a.startDate <= b.endDate && b.startDate <= a.endDate;
 }
 
+export function addDays(iso: string, days: number): string {
+  return toIsoDate(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000);
+}
+
+/**
+ * The dates a loan actually blocks. An approved loan that has started stays out
+ * until someone marks it returned, so an overdue loan occupies the tool through
+ * today even though its agreed end date has passed.
+ */
+export function occupiedRange(
+  loan: { status: LoanStatus; startDate: string; endDate: string },
+  today: string,
+): { startDate: string; endDate: string } {
+  const started = loan.status === "approved" && loan.startDate <= today;
+  return {
+    startDate: loan.startDate,
+    endDate: started && loan.endDate < today ? today : loan.endDate,
+  };
+}
+
+/**
+ * Which "today" a read should use. Queries take the client's UTC date as an
+ * argument so subscriptions re-run when the day changes (Convex doesn't re-run
+ * a query just because Date.now() moved). The value only affects what is shown,
+ * and it is clamped to within a day of the server's clock.
+ */
+export function resolveToday(clientToday: string | undefined, nowMs: number): string {
+  const server = toIsoDate(nowMs);
+  if (!clientToday || !isIsoDate(clientToday)) return server;
+  return Math.abs(daysBetween(server, clientToday)) <= 1 ? clientToday : server;
+}
+
 export function isOverdue(
   loan: { status: LoanStatus; endDate: string },
   today: string,
@@ -122,8 +159,12 @@ export function isOverdue(
   return loan.status === "approved" && loan.endDate < today;
 }
 
-/** First name only: the most we ever show or send about another person. */
+/**
+ * First name only: the most we ever show or send about another person.
+ * Anything that looks like an email address or handle falls back to "Neighbor".
+ */
 export function firstName(fullName: string): string {
   const first = fullName.trim().split(/\s+/)[0];
-  return first && first.length > 0 ? first : "Neighbor";
+  if (!first || /[@+]/.test(first)) return "Neighbor";
+  return first;
 }

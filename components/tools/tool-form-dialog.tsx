@@ -41,6 +41,8 @@ export function ToolFormDialog({
   const pending = create.pending || update.pending;
 
   function onOpenChange(next: boolean) {
+    // Don't close (or reset) the form while a save is in flight.
+    if (!next && pending) return;
     if (next) {
       setValues(
         tool
@@ -131,6 +133,7 @@ export function ToolFormDialog({
             <Label htmlFor="tool-description">Short description</Label>
             <Textarea
               id="tool-description"
+              required
               rows={3}
               maxLength={LIMITS.descriptionMax}
               placeholder="18V, two batteries and a charger. Pick up on Elm St."
@@ -143,7 +146,7 @@ export function ToolFormDialog({
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            <Button type="button" variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>
               Cancel
             </Button>
             <Button type="submit" disabled={pending}>

@@ -1,13 +1,16 @@
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./_generated/server";
-import { LIMITS, firstName, toIsoDate } from "./lib/domain";
+import { LIMITS, firstName, occupiedRange, resolveToday, toIsoDate } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { assertOwner, getActiveTool, publicQuery, userMutation, userQuery } from "./lib/functions";
 import { vCategory, vCondition } from "./lib/validators";
 import { enqueueLoanEvent } from "./notifications";
 
-const PUBLIC_CATALOG_LIMIT = 200;
+const CATALOG_LIMIT = 200;
+
+/** Client's UTC date, so subscriptions re-run at midnight. See resolveToday. */
+const vToday = v.optional(v.string());
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -18,6 +21,9 @@ function cleanToolInput(input: { name: string; description: string }) {
   const description = input.description.trim();
   if (name.length < LIMITS.toolNameMin || name.length > LIMITS.toolNameMax) {
     throw appError("INVALID_INPUT", `Name must be ${LIMITS.toolNameMin}-${LIMITS.toolNameMax} characters.`);
+  }
+  if (description.length === 0) {
+    throw appError("INVALID_INPUT", "Add a short description so neighbors know what they're borrowing.");
   }
   if (description.length > LIMITS.descriptionMax) {
     throw appError("INVALID_INPUT", `Description must be at most ${LIMITS.descriptionMax} characters.`);
@@ -30,34 +36,43 @@ async function activeTools(ctx: QueryCtx) {
     .query("tools")
     .withIndex("by_removed", (q) => q.eq("removedAt", undefined))
     .order("desc")
-    .take(PUBLIC_CATALOG_LIMIT);
+    .take(CATALOG_LIMIT);
+}
+
+export async function approvedLoansFor(ctx: QueryCtx, toolId: Id<"tools">) {
+  return ctx.db
+    .query("loans")
+    .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", "approved"))
+    .collect();
 }
 
 /**
  * A tool is "on loan" once an approved loan has started and until it is
- * marked returned (an overdue loan still keeps it out). Approved loans that
- * start later are upcoming bookings.
+ * marked returned (an overdue loan keeps it out). `booked` lists every range
+ * the tool is blocked for, from today on, with overdue loans extended to today.
  */
 export async function toolAvailability(ctx: QueryCtx, toolId: Id<"tools">, today: string) {
-  const approved = await ctx.db
-    .query("loans")
-    .withIndex("by_tool_status", (q) => q.eq("toolId", toolId).eq("status", "approved"))
-    .collect();
+  const approved = await approvedLoansFor(ctx, toolId);
   const current = approved.find((l) => l.startDate <= today);
-  const upcoming = approved
-    .filter((l) => l.startDate > today)
-    .sort((a, b) => a.startDate.localeCompare(b.startDate))
-    .map((l) => ({ startDate: l.startDate, endDate: l.endDate }));
+  const seen = new Set<string>();
+  const booked = approved
+    .map((l) => occupiedRange(l, today))
+    .filter((r) => r.endDate >= today)
+    .filter((r) => !seen.has(`${r.startDate}|${r.endDate}`) && Boolean(seen.add(`${r.startDate}|${r.endDate}`)))
+    .sort((a, b) => a.startDate.localeCompare(b.startDate));
   return {
     status: current ? ("on_loan" as const) : ("available" as const),
     dueBack: current?.endDate ?? null,
-    upcoming,
+    overdue: current !== undefined && current.endDate < today,
+    booked,
+    upcoming: booked.filter((r) => r.startDate > today),
   };
 }
 
 /**
  * Soft-deletes a tool and cancels its pending requests (each borrower is
- * notified). Approved loans are left alone: the tool still has to come back.
+ * notified). Bounded by LIMITS.maxPendingPerTool. Approved loans are left
+ * alone: the tool still has to come back.
  */
 export async function removeTool(
   ctx: MutationCtx,
@@ -71,9 +86,9 @@ export async function removeTool(
     .withIndex("by_tool_status", (q) => q.eq("toolId", tool._id).eq("status", "pending"))
     .collect();
   for (const loan of pending) {
-    await ctx.db.patch(loan._id, { status: "cancelled", cancelledAt: Date.now(), systemReason: reason });
-    const updated = (await ctx.db.get(loan._id))!;
-    await enqueueLoanEvent(ctx, updated, "loan.cancelled", "borrower", reason);
+    const patch = { status: "cancelled" as const, cancelledAt: Date.now(), systemReason: reason };
+    await ctx.db.patch(loan._id, patch);
+    await enqueueLoanEvent(ctx, { ...loan, ...patch }, "loan.cancelled", "borrower", reason);
   }
   return { cancelledRequests: pending.length };
 }
@@ -87,9 +102,9 @@ export async function removeTool(
  * and category only. No ids, owners, descriptions or dates leave the server.
  */
 export const publicCatalog = publicQuery({
-  args: {},
-  handler: async (ctx) => {
-    const today = toIsoDate(Date.now());
+  args: { today: vToday },
+  handler: async (ctx, args) => {
+    const today = resolveToday(args.today, Date.now());
     const tools = await activeTools(ctx);
     const result: { name: string; category: Doc<"tools">["category"] }[] = [];
     for (const tool of tools) {
@@ -105,10 +120,10 @@ export const publicCatalog = publicQuery({
 // ---------------------------------------------------------------------------
 
 export const list = userQuery({
-  args: { category: v.optional(vCategory) },
-  handler: async (ctx, { category }) => {
-    const today = toIsoDate(Date.now());
-    const tools = (await activeTools(ctx)).filter((t) => !category || t.category === category);
+  args: { category: v.optional(vCategory), today: vToday },
+  handler: async (ctx, args) => {
+    const today = resolveToday(args.today, Date.now());
+    const tools = (await activeTools(ctx)).filter((t) => !args.category || t.category === args.category);
 
     return Promise.all(
       tools.map(async (tool) => {
@@ -139,9 +154,9 @@ export const list = userQuery({
 });
 
 export const myListings = userQuery({
-  args: {},
-  handler: async (ctx) => {
-    const today = toIsoDate(Date.now());
+  args: { today: vToday },
+  handler: async (ctx, args) => {
+    const today = resolveToday(args.today, Date.now());
     const tools = await ctx.db
       .query("tools")
       .withIndex("by_owner", (q) => q.eq("ownerId", ctx.viewer._id))

@@ -10,9 +10,11 @@ import { buttonVariants } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useConvexAction } from "@/hooks/use-convex-action";
+import { useUtcToday } from "@/hooks/use-utc-today";
 
 export function MyRequestsView() {
-  const loans = useQuery(api.loans.myRequests);
+  const today = useUtcToday();
+  const loans = useQuery(api.loans.myRequests, today ? { today } : "skip");
   const cancel = useConvexAction(api.loans.cancel);
 
   return (
@@ -46,12 +48,12 @@ export function MyRequestsView() {
               systemReason={loan.systemReason}
               activity={loan.activity}
               actions={
-                loan.status === "pending" ? (
+                loan.status === "pending" || (loan.status === "approved" && !loan.started) ? (
                   <ConfirmButton
-                    label="Cancel request"
-                    title="Cancel this request?"
+                    label={loan.status === "approved" ? "Cancel loan" : "Cancel request"}
+                    title={loan.status === "approved" ? "Cancel this loan?" : "Cancel this request?"}
                     description={`${loan.counterpart.firstName} will be told you no longer need the ${loan.tool.name}.`}
-                    confirmLabel="Cancel request"
+                    confirmLabel={loan.status === "approved" ? "Cancel loan" : "Cancel request"}
                     pending={cancel.pending}
                     onConfirm={() => cancel.execute({ loanId: loan._id as Id<"loans"> }, "Request cancelled")}
                   />

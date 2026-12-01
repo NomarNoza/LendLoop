@@ -1,8 +1,18 @@
 import { v } from "convex/values";
-import { internalMutation } from "./_generated/server";
+import { internalMutation, internalQuery } from "./_generated/server";
 import { firstName } from "./lib/domain";
 import { appError } from "./lib/errors";
 import { identityMutation, publicQuery } from "./lib/functions";
+
+/**
+ * Display name from the verified JWT. Never derived from the email address:
+ * other neighbors see this name, and an email's local part can be personal.
+ */
+function displayName(identity: { name?: string; givenName?: string; familyName?: string }) {
+  const name =
+    identity.name?.trim() || [identity.givenName, identity.familyName].filter(Boolean).join(" ").trim();
+  return name && !name.includes("@") ? name : "Neighbor";
+}
 
 /**
  * Called by the client right after Clerk sign-in. Creates the user row (role
@@ -13,11 +23,7 @@ export const store = identityMutation({
   args: {},
   handler: async (ctx) => {
     const { identity } = ctx;
-    const name =
-      identity.name?.trim() ||
-      [identity.givenName, identity.familyName].filter(Boolean).join(" ").trim() ||
-      identity.email?.split("@")[0] ||
-      "Neighbor";
+    const name = displayName(identity);
     const email = identity.email?.toLowerCase();
 
     const existing = await ctx.db
@@ -64,21 +70,39 @@ export const me = publicQuery({
 });
 
 /**
- * Bootstrap or revoke admins. Internal: callable only from the Convex CLI or
- * dashboard, e.g.
- *   npx convex run users:setRole '{"email":"you@example.com","role":"admin"}'
+ * Step 1 of granting a role, from the Convex CLI:
+ *   npx convex run users:findByEmail '{"email":"you@example.com"}'
+ * Shows every matching profile with its Clerk subject, so the operator picks
+ * the right account even if an email address was reused.
  */
-export const setRole = internalMutation({
-  args: { email: v.string(), role: v.union(v.literal("admin"), v.literal("user")) },
-  handler: async (ctx, { email, role }) => {
-    const user = await ctx.db
+export const findByEmail = internalQuery({
+  args: { email: v.string() },
+  handler: async (ctx, { email }) => {
+    const users = await ctx.db
       .query("users")
       .withIndex("by_email", (q) => q.eq("email", email.toLowerCase()))
-      .unique();
-    if (!user) {
-      throw appError("NOT_FOUND", `No user with email ${email}. Sign in to the app once first.`);
-    }
-    await ctx.db.patch(user._id, { role });
-    return { userId: user._id, role };
+      .collect();
+    return users.map((u) => ({
+      userId: u._id,
+      name: u.name,
+      role: u.role,
+      clerkSubject: u.tokenIdentifier.split("|").pop(),
+      createdAt: new Date(u._creationTime).toISOString(),
+    }));
+  },
+});
+
+/**
+ * Step 2: grant or revoke by the immutable user id (not by email, which can
+ * change in Clerk or be reassigned). Internal: CLI or dashboard only.
+ *   npx convex run users:setRole '{"userId":"<id from step 1>","role":"admin"}'
+ */
+export const setRole = internalMutation({
+  args: { userId: v.id("users"), role: v.union(v.literal("admin"), v.literal("user")) },
+  handler: async (ctx, { userId, role }) => {
+    const user = await ctx.db.get(userId);
+    if (!user) throw appError("NOT_FOUND", "No user with that id.");
+    await ctx.db.patch(userId, { role });
+    return { userId, name: user.name, role };
   },
 });
