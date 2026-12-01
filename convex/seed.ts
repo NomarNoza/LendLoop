@@ -64,6 +64,14 @@ async function ensureTool(ctx: MutationCtx, f: Fixture) {
     .withIndex("by_seed_key", (q) => q.eq("seedKey", f.seedKey))
     .unique();
   if (existing) return { toolId: existing._id, created: false };
+  // A fixture from before seed keys existed: adopt it instead of duplicating it.
+  const legacy = (await ctx.db.query("tools").withIndex("by_owner", (q) => q.eq("ownerId", f.owner)).collect()).find(
+    (t) => t.seedKey === undefined && t.name === f.name,
+  );
+  if (legacy) {
+    await ctx.db.patch(legacy._id, { seedKey: f.seedKey });
+    return { toolId: legacy._id, created: false };
+  }
   const toolId = await ctx.db.insert("tools", {
     ownerId: f.owner,
     name: f.name,

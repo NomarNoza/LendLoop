@@ -10,9 +10,9 @@ import { removeTool as removeToolAndCancelRequests } from "./tools";
 const LIMIT = 200;
 
 export const allLoans = adminQuery({
-  args: { status: v.optional(vLoanStatus), overdueOnly: v.optional(v.boolean()), today: v.optional(v.string()) },
-  handler: async (ctx, { status, overdueOnly, today: clientToday }) => {
-    const today = serverToday(clientToday, Date.now());
+  args: { status: v.optional(vLoanStatus), overdueOnly: v.optional(v.boolean()), refresh: v.optional(v.string()) },
+  handler: async (ctx, { status, overdueOnly, refresh }) => {
+    const today = serverToday(refresh, Date.now());
     // Filters run in the index, before the limit, so a match is never cut off by newer rows.
     const loans = overdueOnly
       ? await ctx.db

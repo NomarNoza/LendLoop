@@ -9,13 +9,13 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useStableQuery } from "@/hooks/use-stable-query";
-import { useUtcToday } from "@/hooks/use-utc-today";
+import { useRefreshTick } from "@/hooks/use-refresh-tick";
 
 type Loan = FunctionReturnType<typeof api.loans.incoming>[number];
 
 export function IncomingView() {
-  const today = useUtcToday();
-  const loans = useStableQuery(api.loans.incoming, today ? { today } : "skip");
+  const refresh = useRefreshTick();
+  const loans = useStableQuery(api.loans.incoming, refresh ? { refresh } : "skip");
 
   if (loans === undefined) {
     return (

@@ -194,20 +194,20 @@ describe("loans that are out, upcoming or overdue", () => {
     expect(await ana.as.mutation(api.tools.remove, { toolId })).toEqual({ cancelledRequests: 25 });
   });
 
-  test("the server's clock decides; the client's date only triggers a refresh", async () => {
+  test("the server's clock decides; the client's signal only triggers a refresh", async () => {
     const { t, bo, cy, ana, toolId } = await world();
     const loanId = await bo.as.mutation(api.loans.request, { toolId, startDate: day(1), endDate: day(2) });
     await ana.as.mutation(api.loans.approve, { loanId });
     // A device whose clock is a day ahead (or behind) changes nothing.
     for (const d of [day(-1), day(0), day(1)]) {
-      expect((await cy.as.query(api.tools.list, { today: d }))[0].availability.status).toBe("available");
-      expect(await t.query(api.tools.publicCatalog, { today: d })).toHaveLength(1);
+      expect((await cy.as.query(api.tools.list, { refresh: d }))[0].availability.status).toBe("available");
+      expect(await t.query(api.tools.publicCatalog, { refresh: d })).toHaveLength(1);
     }
     // When the server's day actually changes, the same query (new refresh signal) sees it.
     const tomorrow = day(1);
     vi.setSystemTime(new Date(`${tomorrow}T00:00:05Z`));
-    expect((await cy.as.query(api.tools.list, { today: tomorrow }))[0].availability.status).toBe("on_loan");
-    expect(await t.query(api.tools.publicCatalog, { today: tomorrow })).toEqual([]);
+    expect((await cy.as.query(api.tools.list, { refresh: tomorrow }))[0].availability.status).toBe("on_loan");
+    expect(await t.query(api.tools.publicCatalog, { refresh: tomorrow })).toEqual([]);
   });
 
   test("open loans are always listed, however much newer history exists", async () => {

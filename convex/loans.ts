@@ -22,7 +22,8 @@ import { approvedLoansFor } from "./tools";
 const HISTORY_LIMIT = 50;
 const OPEN: LoanStatus[] = ["pending", "approved"];
 const ACTIVITY_LIMIT = 10;
-const vToday = v.optional(v.string());
+/** Client refresh signal (changes every few minutes); its value is ignored. See serverToday. */
+const vRefresh = v.optional(v.string());
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -83,7 +84,7 @@ export async function loanActivity(ctx: QueryCtx, loanId: Id<"loans">) {
     .order("desc")
     .take(ACTIVITY_LIMIT);
   return events
-    .filter((e) => e.status !== "claimed")
+    .filter((e) => e.status === "sent" || e.status === "failed")
     .map((e) => ({ kind: e.kind, status: e.status, at: e.at, channel: e.channel ?? null }));
 }
 
@@ -267,18 +268,18 @@ async function loansFor(ctx: QueryCtx, side: "borrower" | "lender", userId: Id<"
 }
 
 export const myRequests = userQuery({
-  args: { today: vToday },
+  args: { refresh: vRefresh },
   handler: async (ctx, args) => {
-    const today = serverToday(args.today, Date.now());
+    const today = serverToday(args.refresh, Date.now());
     const loans = await loansFor(ctx, "borrower", ctx.viewer._id);
     return Promise.all(loans.map((l) => toLoanView(ctx, l, "borrower", today)));
   },
 });
 
 export const incoming = userQuery({
-  args: { today: vToday },
+  args: { refresh: vRefresh },
   handler: async (ctx, args) => {
-    const today = serverToday(args.today, Date.now());
+    const today = serverToday(args.refresh, Date.now());
     const loans = await loansFor(ctx, "lender", ctx.viewer._id);
     return Promise.all(loans.map((l) => toLoanView(ctx, l, "lender", today)));
   },

@@ -9,8 +9,8 @@ import { enqueueLoanEvent } from "./notifications";
 
 const CATALOG_LIMIT = 200;
 
-/** Client's UTC date: a refresh signal only, so subscriptions re-run at midnight. See serverToday. */
-const vToday = v.optional(v.string());
+/** Client refresh signal (changes every few minutes); its value is ignored. See serverToday. */
+const vRefresh = v.optional(v.string());
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -102,9 +102,9 @@ export async function removeTool(
  * and category only. No ids, owners, descriptions or dates leave the server.
  */
 export const publicCatalog = publicQuery({
-  args: { today: vToday },
+  args: { refresh: vRefresh },
   handler: async (ctx, args) => {
-    const today = serverToday(args.today, Date.now());
+    const today = serverToday(args.refresh, Date.now());
     const tools = await activeTools(ctx);
     const result: { name: string; category: Doc<"tools">["category"] }[] = [];
     for (const tool of tools) {
@@ -120,9 +120,9 @@ export const publicCatalog = publicQuery({
 // ---------------------------------------------------------------------------
 
 export const list = userQuery({
-  args: { category: v.optional(vCategory), today: vToday },
+  args: { category: v.optional(vCategory), refresh: vRefresh },
   handler: async (ctx, args) => {
-    const today = serverToday(args.today, Date.now());
+    const today = serverToday(args.refresh, Date.now());
     const tools = await activeTools(ctx, args.category);
 
     return Promise.all(
@@ -154,9 +154,9 @@ export const list = userQuery({
 });
 
 export const myListings = userQuery({
-  args: { today: vToday },
+  args: { refresh: vRefresh },
   handler: async (ctx, args) => {
-    const today = serverToday(args.today, Date.now());
+    const today = serverToday(args.refresh, Date.now());
     const tools = await ctx.db
       .query("tools")
       .withIndex("by_owner", (q) => q.eq("ownerId", ctx.viewer._id))

@@ -215,7 +215,6 @@ http.route({
     ctx.runMutation(internal.automation.deliverMock, {
       key: str(body, "key")!,
       claimToken: str(body, "claimToken")!,
-      to: str(body, "to")!,
       subject: str(body, "subject")!,
       text: str(body, "text")!,
     }),

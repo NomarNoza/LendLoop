@@ -11,12 +11,12 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/convex/_generated/api";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useStableQuery } from "@/hooks/use-stable-query";
-import { useUtcToday } from "@/hooks/use-utc-today";
+import { useRefreshTick } from "@/hooks/use-refresh-tick";
 import { categoryLabel, conditionLabel, formatRange } from "@/lib/format";
 
 export function MyListingsView() {
-  const today = useUtcToday();
-  const tools = useStableQuery(api.tools.myListings, today ? { today } : "skip");
+  const refresh = useRefreshTick();
+  const tools = useStableQuery(api.tools.myListings, refresh ? { refresh } : "skip");
   const remove = useConvexAction(api.tools.remove);
 
   return (

@@ -89,18 +89,19 @@ describe("signatures", () => {
     expect(paged.status).toBe(401);
   });
 
-  test("a body signed with a BOM doesn't verify for the BOM-less bytes", async () => {
+  test("signatures cover the raw bytes: a BOM changes the body", async () => {
     const t = setup();
     const ts = String(Math.floor(Date.now() / 1000));
-    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode('{"executionId":"1","workflow":"w","message":"m"}')]);
-    const sig = await hmacSha256Hex(INBOUND, withBody(`${ts}.POST./n8n/workflow-errors.`, withBom));
     const plain = enc.encode('{"executionId":"1","workflow":"w","message":"m"}');
-    const res = await t.fetch("/n8n/workflow-errors", {
-      method: "POST",
-      headers: { "x-lendloop-timestamp": ts, "x-lendloop-signature": `sha256=${sig}` },
-      body: plain,
-    });
-    expect(res.status).toBe(401);
+    const withBom = new Uint8Array([0xef, 0xbb, 0xbf, ...plain]);
+    const send = async (signed: Uint8Array<ArrayBuffer>, sent: Uint8Array<ArrayBuffer>) => {
+      const sig = await hmacSha256Hex(INBOUND, withBody(`${ts}.POST./n8n/workflow-errors.`, signed));
+      return t.fetch("/n8n/workflow-errors", { method: "POST", headers: { "x-lendloop-timestamp": ts, "x-lendloop-signature": `sha256=${sig}` }, body: sent });
+    };
+    // Signed without a BOM, sent with one: a decode-then-verify server would accept this. Raw bytes don't.
+    expect((await send(plain, withBom)).status).toBe(401);
+    // Signed and sent with the BOM: valid, and the JSON still parses.
+    expect((await send(withBom, withBom)).status).toBe(200);
   });
 
   test("fails closed without a secret; validates bodies; caps size in bytes", async () => {
@@ -146,7 +147,7 @@ describe("overdue reminders (workflow 2)", () => {
     expect(await post(t, "/n8n/reminders/claim", { reminderKey: key, runId: "run-1" })).toEqual(first);
     expect(await post(t, "/n8n/reminders/claim", { reminderKey: key, runId: "run-2" })).toEqual({ claimed: false, reason: "in_progress" });
 
-    const msg = { key, claimToken: first.claimToken, to: "bo.borrower@example.com", subject: "s", text: "t" };
+    const msg = { key, claimToken: first.claimToken, subject: "s", text: "t" };
     expect(await post(t, "/n8n/deliveries", msg)).toEqual({ delivered: true, reason: null });
     // n8n crashed and retried after delivering: no second message.
     expect(await post(t, "/n8n/deliveries", msg)).toEqual({ delivered: false, reason: "already_sent" });
@@ -167,7 +168,7 @@ describe("overdue reminders (workflow 2)", () => {
     expect(again.claimed).toBe(true);
     expect(again.claimToken).not.toBe(a.claimToken);
     // The old token can't deliver anymore.
-    const msg = { key, to: "bo.borrower@example.com", subject: "s", text: "t" };
+    const msg = { key, subject: "s", text: "t" };
     expect(await post(t, "/n8n/deliveries", { ...msg, claimToken: a.claimToken })).toEqual({ delivered: false, reason: "lease_lost" });
     expect(await post(t, "/n8n/deliveries", { ...msg, claimToken: again.claimToken })).toEqual({ delivered: true, reason: null });
   });
@@ -201,9 +202,36 @@ describe("overdue reminders (workflow 2)", () => {
     vi.setSystemTime(new Date(`${today}T23:59:50Z`));
     const claim = await post(t, "/n8n/reminders/claim", { reminderKey: key, runId: "late" });
     vi.setSystemTime(new Date(`${tomorrow}T00:00:30Z`)); // 40 seconds later: lease still live
-    const res = await post(t, "/n8n/deliveries", { key, claimToken: claim.claimToken, to: "bo.borrower@example.com", subject: "s", text: "t" });
+    const res = await post(t, "/n8n/deliveries", { key, claimToken: claim.claimToken, subject: "s", text: "t" });
     expect(res).toEqual({ delivered: false, reason: "stale_date" });
     expect(await t.run((ctx) => ctx.db.query("messages").collect())).toHaveLength(0);
+  });
+
+  test("the mailbox uses the borrower's current address, resolved inside the delivery", async () => {
+    const { t, bo, key } = await overdueWorld();
+    const claim = await post(t, "/n8n/reminders/claim", { reminderKey: key, runId: "r" });
+    await t.run((ctx) => ctx.db.patch(bo.userId, { email: "bo.new@example.com" }));
+    expect(await post(t, "/n8n/deliveries", { key, claimToken: claim.claimToken, subject: "s", text: "t" })).toEqual({ delivered: true, reason: null });
+    expect((await t.run((ctx) => ctx.db.query("messages").first()))?.to).toBe("bo.new@example.com");
+  });
+
+  test("a loan returned between claim and delivery is skipped, not reported as a failure", async () => {
+    const { t, ana, loanId, key } = await overdueWorld();
+    const admin = await signIn(t, "Ada Admin", "admin");
+    const claim = await post(t, "/n8n/reminders/claim", { reminderKey: key, runId: "r" });
+    await ana.as.mutation(api.loans.markReturned, { loanId });
+    expect(await post(t, "/n8n/deliveries", { key, claimToken: claim.claimToken, subject: "s", text: "t" })).toEqual({ delivered: false, reason: "not_overdue" });
+    expect((await t.run((ctx) => ctx.db.query("automationEvents").first()))?.status).toBe("skipped");
+    expect((await admin.as.query(api.admin.automationHealth, {})).failedReminders).toHaveLength(0);
+    expect((await ana.as.query(api.loans.incoming, {}))[0].activity).toEqual([]);
+  });
+
+  test("a claim made before issued-token tracking can still report its result", async () => {
+    const { t, loanId, key } = await overdueWorld();
+    await t.run((ctx) =>
+      ctx.db.insert("automationEvents", { idempotencyKey: key, kind: "overdue_reminder", status: "claimed", loanId, at: Date.now(), attempts: 1, claimedBy: "40", claimToken: "40#1" }),
+    );
+    expect(await post(t, "/n8n/reminders/result", { reminderKey: key, claimToken: "40#1", status: "sent" })).toEqual({ duplicate: false, ignored: null });
   });
 
   test("only today's key can be claimed, and returned loans are skipped", async () => {
@@ -325,7 +353,7 @@ describe("request notifications (workflow 1)", () => {
     expect((await t.run((ctx) => ctx.db.get(row._id)))?.status).toBe("failed");
   });
 
-  test("the sweeper delivers an orphaned row that has no scheduled action", async () => {
+  test("the sweeper delivers an orphaned row hidden behind 200 rows in backoff", async () => {
     const { t, bo, toolId } = await requestWorld();
     let calls = 0;
     vi.stubGlobal("fetch", async () => {
@@ -335,37 +363,20 @@ describe("request notifications (workflow 1)", () => {
     const loanId = await t.run((ctx) =>
       ctx.db.insert("loans", { toolId, lenderId: bo.userId, borrowerId: bo.userId, startDate: day(1), endDate: day(2), status: "pending" }),
     );
-    // Inserted directly: nothing was scheduled for it.
-    const outboxId = await t.run((ctx) =>
-      ctx.db.insert("outbox", {
-        eventId: crypto.randomUUID(),
-        loanId,
-        type: "loan.requested",
-        recipientRole: "lender",
-        status: "pending",
-        attempts: 0,
-        nextAttemptAt: Date.now() - 1,
-      }),
-    );
-    // 60 rows waiting in backoff must not hide it.
-    for (let i = 0; i < 60; i++) {
-      await t.run((ctx) =>
-        ctx.db.insert("outbox", {
-          eventId: crypto.randomUUID(),
-          loanId,
-          type: "loan.requested",
-          recipientRole: "lender",
-          status: "pending",
-          attempts: 1,
-          nextAttemptAt: Date.now() + 3_600_000,
-        }),
+    const row = (nextAttemptAt: number, attempts: number) =>
+      t.run((ctx) =>
+        ctx.db.insert("outbox", { eventId: crypto.randomUUID(), loanId, type: "loan.requested", recipientRole: "lender", status: "pending", attempts, nextAttemptAt }),
       );
-    }
+    // Older rows waiting in backoff first: a "take the first 200 pending" sweep would only see these.
+    for (let i = 0; i < 200; i++) await row(Date.now() + 3_600_000, 1);
+    // Then the orphan: due now, and nothing was ever scheduled for it.
+    const orphan = await row(Date.now() - 1, 0);
+
     expect(await t.mutation(internal.notifications.sweep, {})).toEqual({ requeued: 1 });
     vi.advanceTimersByTime(1);
     await t.finishInProgressScheduledFunctions();
     expect(calls).toBe(1);
-    expect((await t.run((ctx) => ctx.db.get(outboxId)))?.status).toBe("sent");
+    expect((await t.run((ctx) => ctx.db.get(orphan)))?.status).toBe("sent");
   });
 
   test("claim + mailbox delivery is idempotent per eventId and shows on the loan", async () => {
@@ -378,7 +389,7 @@ describe("request notifications (workflow 1)", () => {
     const claim = await post(t, "/n8n/notifications/claim", { eventId: row.eventId, runId: "exec-1" });
     expect(claim).toMatchObject({ claimed: true });
     expect(await post(t, "/n8n/notifications/claim", { eventId: row.eventId, runId: "exec-2" })).toEqual({ claimed: false, reason: "in_progress" });
-    const msg = { key, claimToken: claim.claimToken, to: "ana.lender@example.com", subject: "s", text: "t" };
+    const msg = { key, claimToken: claim.claimToken, subject: "s", text: "t" };
     expect(await post(t, "/n8n/deliveries", msg)).toEqual({ delivered: true, reason: null });
     expect(await post(t, "/n8n/deliveries", msg)).toEqual({ delivered: false, reason: "already_sent" });
     expect(await post(t, "/n8n/notifications/claim", { eventId: row.eventId, runId: "exec-3" })).toEqual({ claimed: false, reason: "already_sent" });
@@ -398,7 +409,6 @@ describe("request notifications (workflow 1)", () => {
     const res = await post(t, "/n8n/deliveries", {
       key: `notify:${requested.eventId}`,
       claimToken: claim.claimToken,
-      to: "ana.lender@example.com",
       subject: "New request",
       text: "approve or decline",
     });

@@ -45,7 +45,7 @@ Workflow rules enforced by the backend:
 - The borrower can cancel a pending request, or an approved loan that hasn't started yet. The lender can mark a loan returned only once it has started, so a future booking can't be freed early.
 - A tool that is out on loan or has an upcoming approved booking can't be deleted by its owner. An admin can still remove it.
 - Deleting a listing cancels its pending requests. Listings need a name and a short description.
-- Availability and "overdue" re-compute at UTC midnight. The client passes the current UTC date to its queries, because a Convex subscription doesn't re-run just because the clock moved. The server clamps that date to within a day of its own.
+- Availability and "overdue" are always computed with the **server's** UTC date. Views pass a refresh signal that changes every 5 minutes, because a Convex subscription doesn't re-run just because the clock moved. They roll over within minutes of midnight, and a device with a wrong clock can't change what anyone sees.
 
 ---
 
@@ -287,8 +287,8 @@ sequenceDiagram
   else another run holds a live claim
     W-->>A: 503 (retry later)
   else claimed (claimToken)
-    W->>H: POST /n8n/deliveries {key, claimToken, to, subject, text}
-    Note over H: mock mailbox: insert message + mark sent, one transaction,<br/>only with the live lease, only if the loan still matches
+    W->>H: POST /n8n/deliveries {key, claimToken, subject, text}
+    Note over H: mock mailbox: resolve the recipient's current address,<br/>insert message + mark sent in one transaction,<br/>only with the live lease, only if the loan still matches
     W-->>A: 200 {ok:true}, or 503 if the lease was lost, or 502 if delivery failed
   end
   A->>O: sent only on the JSON acknowledgement; else retry (30s, 2m, 10m, 30m), then failed
@@ -329,7 +329,10 @@ sequenceDiagram
   - If another run holds a **live** lease (15 minutes), the claim returns `in_progress`. WF1 turns that into a `503` so Convex retries later.
   - If the same run repeats its claim (an HTTP retry after a lost response), it gets its live lease back. Once a lease has expired, everyone, including that run, gets a fresh lease and token.
   - The claim also returns `not_overdue` for a loan already returned, `superseded` for a notification whose loan moved on (a "new request" after the borrower cancelled), and `stale_date` for a reminder key whose day isn't today on the server.
-- **The mock channel is exactly-once.** "Sending" means `POST /n8n/deliveries`: Convex inserts the message into its `messages` mailbox and marks the key sent **in one transaction**, only for the caller holding the live lease. At that same moment it re-checks that the message still applies (still today, loan still overdue or still in the announced status). A crash, retry or replay can't produce a second message, and a reminder claimed at 23:59 isn't delivered after midnight.
+- **The mock channel is exactly-once.** "Sending" means `POST /n8n/deliveries`: Convex inserts the message into its `messages` mailbox and marks the key sent **in one transaction**, only for the caller holding the live lease. In that same transaction it resolves the recipient's **current** address, and re-checks that the message still applies (still today, loan still overdue or still in the announced status).
+  - A crash, retry or replay can't produce a second message, and a reminder claimed at 23:59 isn't delivered after midnight.
+  - A message that stopped applying is recorded as `skipped`, not `failed`, so returning a tool mid-run doesn't raise a false alarm.
+- **n8n trusts nothing it doesn't recognize.** Every Code node checks the shape of Convex's answers: `claimed` plus a token, or one of the documented reasons. An unexpected body, such as a 200 maintenance page, is an error, never a success. WF1 answers `200` only for a delivery, `already_sent` or `superseded`; anything else is `502` or `503`, so Convex retries.
 - **Results are bound to issued tokens.** A write-back must carry a token Convex issued for that key. A `failed` only counts from the current lease, so a late failure from an expired run can't cancel a newer one. Repeating the same failure changes nothing.
 - **Paging that can't starve or break.** The overdue endpoint pages by cursor over the index, so a page made entirely of loans already reminded today still advances. WF2 follows the cursor until `isDone`, with no silent page cap. Each page carries the first page's `asOf`, and a UTC day change mid-walk returns `409`, so WF2 restarts.
 - **One loan can't strand another.** WF2 claims and delivers each loan independently, catching errors per loan. A borrower without an email fails only their own reminder, recorded as `failed`. If any loan couldn't be processed at all (Convex unreachable), the Summary node fails the run so WF3 alerts. The hourly catch-up runs until 12:00 UTC then retry it; reminders still go out at most once a day.
@@ -387,7 +390,7 @@ Verification checks the timestamp first (±5 minutes) and then the signature, in
 ## Tests
 
 ```bash
-pnpm test        # vitest + convex-test: 54 tests
+pnpm test        # vitest + convex-test: 59 tests
 pnpm typecheck
 pnpm lint
 ```
@@ -396,7 +399,7 @@ pnpm lint
 |---|---|
 | `tests/rbac.test.ts` | Every row of the permission matrix: visitors, owners vs strangers, lender-only actions, borrower-only cancel, admin-only functions, CLI-only role grant by user id, public catalog exposes only name + category; neighbors never see an email, handle, surname or legacy email-derived name; the admin directory has no emails |
 | `tests/loans.test.ts` | Date validation, blank descriptions, state machine, overlap and auto-decline, unreturned overdue loans blocking requests and approvals, no early return of future loans, borrower cancelling a future loan, cap on open requests, availability, the server's clock deciding (a wrong client date changes nothing), open loans never hidden by history, filters applied before limits, minimal delivered payload |
-| `tests/automation.test.ts` | An independent HMAC test vector (computed outside this codebase) and the raw-bytes/BOM case; rejected unsigned, stale, path- and page-replayed requests; byte cap; paging across 150 loans and the day-change restart; the claim protocol (same-run live lease, expired lease reissued even to the same run, stale failures ignored, repeated failures no-ops, forged tokens rejected); mailbox exactly-once; no delivery after midnight or after cancellation; stray HTTP 200s rejected; current email on retry; lease generations; crash budget; the sweeper delivering an orphaned row hidden behind 60 rows in backoff; admin retry; error dedupe. The clock is pinned to midday UTC, so nothing flakes near midnight. |
+| `tests/automation.test.ts` | An independent HMAC test vector (computed outside this codebase) and the BOM cases that only raw-byte verification passes; rejected unsigned, stale, path- and page-replayed requests; byte cap; paging across 150 loans and the day-change restart; the claim protocol (same-run live lease, expired lease reissued even to the same run, stale failures ignored, repeated failures no-ops, forged tokens rejected); mailbox exactly-once; no delivery after midnight or after cancellation; stray HTTP 200s rejected; current email on retry; lease generations; crash budget; the sweeper delivering an orphaned row created after 200 rows in backoff; the mailbox using the recipient's current address; a loan returned mid-run recorded as skipped (no false alarm); legacy claim tokens; admin retry; error dedupe. The clock is pinned to midday UTC, so nothing flakes near midnight. |
 
 The n8n side was also tested end to end against a local Convex backend with n8n 3.4.1:
 - valid events, a tampered signature and a stale timestamp;

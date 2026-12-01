@@ -77,7 +77,8 @@ async function claim(
   // No live lease (new, failed, or expired, even if it was this run's): take a fresh one.
   const attempts = (existing?.attempts ?? 0) + 1;
   const claimToken = `${runId}#${attempts}`;
-  const issuedTokens = [...(existing?.issuedTokens ?? []), claimToken].slice(-MAX_TOKENS_KEPT);
+  const previous = existing?.issuedTokens ?? (existing?.claimToken ? [existing.claimToken] : []);
+  const issuedTokens = [...previous, claimToken].slice(-MAX_TOKENS_KEPT);
   const lease = { status: "claimed" as const, at: now, attempts, claimedBy: runId, claimToken, issuedTokens };
   if (existing) await ctx.db.patch(existing._id, lease);
   else await ctx.db.insert("automationEvents", { idempotencyKey: key, ...fresh, ...lease });
@@ -92,7 +93,9 @@ async function recordResult(
 ) {
   const existing = await findByKey(ctx, key);
   if (!existing || existing.kind !== kind) throw appError("NOT_FOUND", "Unknown key. Claim it first.");
-  if (!existing.issuedTokens?.includes(r.claimToken)) throw appError("INVALID_INPUT", "That claimToken was never issued for this key.");
+  // Rows claimed before `issuedTokens` existed only carry their current token.
+  const issued = existing.issuedTokens ?? (existing.claimToken ? [existing.claimToken] : []);
+  if (!issued.includes(r.claimToken)) throw appError("INVALID_INPUT", "That claimToken was never issued for this key.");
   if (existing.status === "sent") return { duplicate: true, ignored: null };
   if (r.status === "failed") {
     if (existing.claimToken !== r.claimToken) return { duplicate: false, ignored: "stale_claim" as const };
@@ -127,7 +130,8 @@ const ANNOUNCES: Record<LoanEventType, LoanStatus> = {
   "loan.returned": "returned",
 };
 
-type Target = { kind: AutomationKind; loanId: Id<"loans">; stillApplies: Skip | null };
+/** Which message a key refers to, whether it still applies, and who receives it (resolved now). */
+type Target = { kind: AutomationKind; loanId: Id<"loans">; stillApplies: Skip | null; recipientId: Id<"users"> | null };
 
 async function resolveKey(ctx: MutationCtx, key: string): Promise<Target> {
   const reminder = /^reminder:([^:]+):(\d{4}-\d{2}-\d{2})$/.exec(key);
@@ -140,7 +144,7 @@ async function resolveKey(ctx: MutationCtx, key: string): Promise<Target> {
     // midnight (or a forged future key) can't send a reminder for another day.
     const stillApplies =
       reminder[2] !== toIsoDate(Date.now()) ? "stale_date" : !isOverdue(loan, reminder[2]) ? "not_overdue" : null;
-    return { kind: "overdue_reminder", loanId, stillApplies };
+    return { kind: "overdue_reminder", loanId, stillApplies, recipientId: loan.borrowerId };
   }
   const notify = /^notify:([0-9a-f-]{36})$/.exec(key);
   if (notify) {
@@ -152,7 +156,8 @@ async function resolveKey(ctx: MutationCtx, key: string): Promise<Target> {
     // A retried "loan.requested" must not reach the lender after the borrower cancelled.
     const loan = await ctx.db.get(outbox.loanId);
     const stillApplies = !loan || loan.status !== ANNOUNCES[outbox.type] ? "superseded" : null;
-    return { kind: "request_notification", loanId: outbox.loanId, stillApplies };
+    const recipientId = loan ? (outbox.recipientRole === "lender" ? loan.lenderId : loan.borrowerId) : null;
+    return { kind: "request_notification", loanId: outbox.loanId, stillApplies, recipientId };
   }
   throw appError("INVALID_INPUT", "Malformed key.");
 }
@@ -183,7 +188,7 @@ export const overdueLoans = internalQuery({
         .query("automationEvents")
         .withIndex("by_key", (q) => q.eq("idempotencyKey", key))
         .unique();
-      if (existing?.status === "sent") continue;
+      if (existing?.status === "sent" || existing?.status === "skipped") continue;
 
       const [tool, borrower] = await Promise.all([ctx.db.get(loan.toolId), ctx.db.get(loan.borrowerId)]);
       loans.push({
@@ -239,17 +244,18 @@ export const recordNotificationResult = internalMutation({
  * Delivers a message through the mock channel and records it as sent, in one
  * transaction. Exactly-once: a duplicate call is acknowledged without a second
  * message, a caller without the live lease delivers nothing, and a message
- * that stopped applying (day over, loan moved on) is not delivered.
+ * that stopped applying (day over, loan returned or moved on) is recorded as
+ * `skipped`, not delivered. The recipient's address is resolved here, from
+ * current data: whatever address n8n had in hand is not trusted.
  */
 export const deliverMock = internalMutation({
   args: {
     key: v.string(),
     claimToken: v.string(),
-    to: v.string(),
     subject: v.string(),
     text: v.string(),
   },
-  handler: async (ctx, { key, claimToken, to, subject, text }) => {
+  handler: async (ctx, { key, claimToken, subject, text }) => {
     const existing = await findByKey(ctx, key);
     if (!existing) throw appError("NOT_FOUND", "Unknown key. Claim it first.");
     if (existing.status === "sent") return { delivered: false, reason: "already_sent" as const };
@@ -258,17 +264,21 @@ export const deliverMock = internalMutation({
     }
     const target = await resolveKey(ctx, key);
     if (target.stillApplies) {
-      await ctx.db.patch(existing._id, { status: "failed", at: Date.now(), detail: `not delivered: ${target.stillApplies}` });
+      await ctx.db.patch(existing._id, { status: "skipped", at: Date.now(), detail: `not delivered: ${target.stillApplies}` });
       return { delivered: false, reason: target.stillApplies };
     }
-    if (!to.includes("@")) throw appError("INVALID_INPUT", "Recipient has no email address.");
+    const recipient = target.recipientId ? await ctx.db.get(target.recipientId) : null;
+    if (!recipient?.email) {
+      await ctx.db.patch(existing._id, { status: "failed", at: Date.now(), channel: "mock", detail: "recipient has no email address" });
+      return { delivered: false, reason: "no_email" as const };
+    }
 
     const at = Date.now();
     await ctx.db.insert("messages", {
       key,
       kind: target.kind,
       loanId: target.loanId,
-      to: to.slice(0, 320),
+      to: recipient.email,
       subject: subject.slice(0, 200),
       text: text.slice(0, 2000),
       at,

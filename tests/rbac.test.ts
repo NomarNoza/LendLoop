@@ -178,4 +178,16 @@ describe("admin", () => {
     const users = await admin.as.query(api.admin.listUsers, {});
     expect(JSON.stringify(users)).not.toContain("@");
   });
+  test("the seed adopts fixtures created before seed keys instead of duplicating them", async () => {
+    const t = setup();
+    await t.mutation(internal.seed.demo, {});
+    // Simulate an older seed run: strip the keys from its fixtures.
+    await t.run(async (ctx) => {
+      for (const tool of await ctx.db.query("tools").collect()) await ctx.db.patch(tool._id, { seedKey: undefined });
+    });
+    const before = await t.run(async (ctx) => ({ tools: (await ctx.db.query("tools").collect()).length, loans: (await ctx.db.query("loans").collect()).length }));
+    await t.mutation(internal.seed.demo, {});
+    const after = await t.run(async (ctx) => ({ tools: (await ctx.db.query("tools").collect()).length, loans: (await ctx.db.query("loans").collect()).length }));
+    expect(after).toEqual(before);
+  });
 });

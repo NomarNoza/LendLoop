@@ -10,11 +10,11 @@ import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useStableQuery } from "@/hooks/use-stable-query";
-import { useUtcToday } from "@/hooks/use-utc-today";
+import { useRefreshTick } from "@/hooks/use-refresh-tick";
 
 export function MyRequestsView() {
-  const today = useUtcToday();
-  const loans = useStableQuery(api.loans.myRequests, today ? { today } : "skip");
+  const refresh = useRefreshTick();
+  const loans = useStableQuery(api.loans.myRequests, refresh ? { refresh } : "skip");
   const cancel = useConvexAction(api.loans.cancel);
 
   return (

@@ -69,7 +69,8 @@ export const AUTOMATION_KINDS = [
 ] as const;
 export type AutomationKind = (typeof AUTOMATION_KINDS)[number];
 
-export const AUTOMATION_STATUSES = ["claimed", "sent", "failed"] as const;
+/** `skipped`: the message stopped applying before delivery (loan returned, day over, loan moved on). Not a failure. */
+export const AUTOMATION_STATUSES = ["claimed", "sent", "failed", "skipped"] as const;
 export type AutomationStatus = (typeof AUTOMATION_STATUSES)[number];
 
 export const LIMITS = {
@@ -141,12 +142,12 @@ export function occupiedRange(
 }
 
 /**
- * The "today" every read uses: always the server's UTC date. Queries also
- * accept the client's UTC date as an argument, but only as a refresh signal:
- * when it changes at midnight the subscription re-runs (Convex re-runs a query
- * when its arguments or data change, not when the clock moves). The value
- * itself is ignored, so a device with a wrong clock can't change what anyone
- * sees or which actions are offered.
+ * The "today" every read uses: always the server's UTC date. Queries also take
+ * a `refresh` argument from the client that changes every few minutes; it is
+ * only a signal to re-run the subscription (Convex re-runs a query when its
+ * arguments or data change, not when the clock moves). Its value is ignored,
+ * so a device with a wrong clock can't change what anyone sees, and a client
+ * clock that is a few minutes off still refreshes within minutes of midnight.
  */
 export function serverToday(_refreshSignal: string | undefined, nowMs: number): string {
   return toIsoDate(nowMs);
@@ -160,22 +161,13 @@ export function isOverdue(
 }
 
 /**
- * The only name other neighbors ever see. Uses the stored public (given) name;
- * for older rows without one, the first word of the full name, unless it is
- * really the email's local part (an email-derived legacy name), in which case
- * "Neighbor".
+ * The only name other neighbors ever see: the verified given name stored at
+ * sign-in. Rows without one (created before `publicName` existed) show as
+ * "Neighbor" until their owner signs in again, rather than guessing from a
+ * full name that might be a surname or derived from an email address.
  */
-export function publicNameOf(
-  user: { name: string; publicName?: string; email?: string } | null | undefined,
-): string {
-  if (!user) return "Neighbor";
-  // Current rows: the verified given name, stored at sign-in. Trust it.
-  if (user.publicName !== undefined) return firstName(user.publicName);
-  // Legacy rows (before publicName existed): mask names that were derived from the email.
-  const candidate = firstName(user.name);
-  const local = user.email?.split("@")[0]?.toLowerCase();
-  if (local && (candidate.toLowerCase() === local || user.name.trim().toLowerCase() === local)) return "Neighbor";
-  return candidate;
+export function publicNameOf(user: { publicName?: string } | null | undefined): string {
+  return user?.publicName !== undefined ? firstName(user.publicName) : "Neighbor";
 }
 
 /**

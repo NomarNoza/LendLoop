@@ -13,7 +13,7 @@ import { api } from "@/convex/_generated/api";
 import { CATEGORIES, type Category } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useStableQuery } from "@/hooks/use-stable-query";
-import { useUtcToday } from "@/hooks/use-utc-today";
+import { useRefreshTick } from "@/hooks/use-refresh-tick";
 import { useViewer } from "@/hooks/use-viewer";
 import { categoryLabel, conditionLabel, formatRange } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -22,8 +22,8 @@ type Tool = FunctionReturnType<typeof api.tools.list>[number];
 
 export function BrowseView() {
   const [category, setCategory] = useState<Category | undefined>(undefined);
-  const today = useUtcToday();
-  const tools = useStableQuery(api.tools.list, today ? { category, today } : "skip");
+  const refresh = useRefreshTick();
+  const tools = useStableQuery(api.tools.list, refresh ? { category, refresh } : "skip");
 
   return (
     <>

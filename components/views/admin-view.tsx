@@ -15,7 +15,7 @@ import { LIMITS, LOAN_STATUSES, type LoanStatus } from "@/convex/lib/domain";
 import { useConvexAction } from "@/hooks/use-convex-action";
 import { useViewer } from "@/hooks/use-viewer";
 import { useStableQuery } from "@/hooks/use-stable-query";
-import { useUtcToday } from "@/hooks/use-utc-today";
+import { useRefreshTick } from "@/hooks/use-refresh-tick";
 import { formatRange, timeAgo } from "@/lib/format";
 
 
@@ -121,8 +121,8 @@ function AutomationHealth() {
 function AllLoans() {
   const [status, setStatus] = useState<LoanStatus | "">("");
   const [overdueOnly, setOverdueOnly] = useState(false);
-  const today = useUtcToday();
-  const loans = useStableQuery(api.admin.allLoans, today ? { status: status || undefined, overdueOnly, today } : "skip");
+  const refresh = useRefreshTick();
+  const loans = useStableQuery(api.admin.allLoans, refresh ? { status: status || undefined, overdueOnly, refresh } : "skip");
 
   return (
     <section>
